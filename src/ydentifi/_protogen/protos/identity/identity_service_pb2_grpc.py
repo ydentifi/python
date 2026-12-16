@@ -124,6 +124,11 @@ class IdentityServiceStub:
                 request_serializer=protos_dot_identity_dot_identity__service__pb2.AwaitChallengeRequest.SerializeToString,
                 response_deserializer=protos_dot_identity_dot_identity__service__pb2.AwaitChallengeFrame.FromString,
                 _registered_method=True)
+        self.SubmitOfflineAnswer = channel.unary_unary(
+                '/identity.IdentityService/SubmitOfflineAnswer',
+                request_serializer=protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerRequest.SerializeToString,
+                response_deserializer=protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerResponse.FromString,
+                _registered_method=True)
 
 
 class IdentityServiceServicer:
@@ -237,6 +242,12 @@ class IdentityServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubmitOfflineAnswer(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_IdentityServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -329,6 +340,11 @@ def add_IdentityServiceServicer_to_server(servicer, server):
                     servicer.AwaitChallenge,
                     request_deserializer=protos_dot_identity_dot_identity__service__pb2.AwaitChallengeRequest.FromString,
                     response_serializer=protos_dot_identity_dot_identity__service__pb2.AwaitChallengeFrame.SerializeToString,
+            ),
+            'SubmitOfflineAnswer': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitOfflineAnswer,
+                    request_deserializer=protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerRequest.FromString,
+                    response_serializer=protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -817,6 +833,33 @@ class IdentityService:
             '/identity.IdentityService/AwaitChallenge',
             protos_dot_identity_dot_identity__service__pb2.AwaitChallengeRequest.SerializeToString,
             protos_dot_identity_dot_identity__service__pb2.AwaitChallengeFrame.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitOfflineAnswer(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/identity.IdentityService/SubmitOfflineAnswer',
+            protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerRequest.SerializeToString,
+            protos_dot_identity_dot_identity__service__pb2.SubmitOfflineAnswerResponse.FromString,
             options,
             channel_credentials,
             insecure,

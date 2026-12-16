@@ -1,6 +1,7 @@
 """The request and result types.
 
-Each is a frozen dataclass. Times are timezone-aware ``datetime`` values in UTC.
+Each is a frozen dataclass. Times are timezone-aware ``datetime`` values, with
+the offset the server's text gives; the server gives UTC.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from ydentifi._enums import (
+    AnswerMode,
     AuthStrength,
     ChallengeExpression,
     ChallengeStatus,
@@ -53,9 +55,10 @@ class Device:
 
     Attributes:
         device_id: One enrollment of one phone, a UUID.
-        permanent_id: The phone itself, the same under every relying party
-            and every deployment. Relying parties that compare their lists
-            can link one phone's users.
+        permanent_id: The user's phone, the target of a ban for the user.
+            It differs for every user, relying party and deployment, so
+            relying parties that compare their lists cannot link one
+            phone's users by it.
         platform: ``IOS`` or ``ANDROID``.
         status: ``ACTIVE``, ``INACTIVE`` or ``BANNED``.
         created_at: When the phone was enrolled.
@@ -63,7 +66,9 @@ class Device:
             approval, or ``None``.
         name: The device's display name, or empty.
         model: The hardware model the phone declared at enrollment, or empty.
-            The server does not check it.
+            The server does not check it. Neither ``name`` nor ``model`` is
+            checked: each is shown as untrusted text, escaped for the page or
+            screen that shows it.
     """
 
     device_id: str
@@ -153,14 +158,44 @@ class Challenge:
 
     Attributes:
         challenge_id: The challenge's ID, a 26-character ULID.
-        qr_encoded: A link to the challenge, to be rendered as a QR code
-            exactly as given.
         expires_at: When the challenge expires unanswered.
+        answer_mode: The challenge's answer mode, the one the request named.
+        offline_targets: One entry for each device that can answer a
+            challenge of ``AnswerMode.OFFLINE``, at most three, in enrollment
+            order; empty for any other challenge.
     """
 
     challenge_id: str
-    qr_encoded: str
     expires_at: datetime
+    answer_mode: AnswerMode = AnswerMode.UNSPECIFIED
+    offline_targets: tuple[OfflineTarget, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineTarget:
+    """A device that can answer a challenge of ``AnswerMode.OFFLINE``, and its request symbol.
+
+    A symbol is made for one device, and only that device can answer it.
+
+    Attributes:
+        device_id: The device's ID, a UUID, passed unchanged to
+            ``submit_offline_answer`` when this target's symbol is the one shown.
+        name: The device's display name, or empty.
+        model: The hardware model the device declared at enrollment, or
+            empty. It is not verified. Neither ``name`` nor ``model`` is
+            checked by the server: the terminal shows each as untrusted text,
+            escaped for the page or screen that shows it.
+        platform: The device's operating system.
+        qr_encoded: The text of the request symbol: ``YOC:`` followed by
+            Base45 characters, drawn unchanged as one QR code in alphanumeric
+            mode. It is not a URL.
+    """
+
+    device_id: str
+    name: str
+    model: str
+    platform: DevicePlatform
+    qr_encoded: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,17 +209,28 @@ class ChallengeResult:
         status: The challenge's state.
         expression: The user's answer.
         signature: The phone's signature over the challenge, set on
-            ``APPROVED``, ``DENIED`` and ``REJECTED``. The server checked it;
-            no call returns the phone's key.
+            ``APPROVED``, ``DENIED`` and ``REJECTED`` in the online ceremony.
+            The server checked it; no call returns the phone's key. For a
+            challenge of
+            ``AnswerMode.OFFLINE`` it is the 64-byte ECDSA P-256 signature,
+            r then s, of an answer symbol, and it is empty for an approval
+            by code and on ``REJECTED``.
         decline_reason: The reason the user gave, set only on ``DENIED``.
-        verification_failure: The check that refused an approval, set only
-            on ``REJECTED``.
+        verification_failure: The check that refused an approval, or
+            ``WRONG_OFFLINE_ANSWER`` for a wrong offline answer; set only on
+            ``REJECTED``.
         location_result: The phone's evaluation of the geofence, set only
             when the phone reported one.
-        emitted_at: When the server sent the frame.
+        emitted_at: When the server sent the frame. The SDK always sets it:
+            a frame without it ends the stream with
+            :class:`MalformedResponseError`. The type admits ``None`` only
+            for a value built by hand without it.
         auth_strength: The unlock the phone used, set when the phone
             answered and ``UNSPECIFIED`` otherwise. It meets the challenge's
-            ``min_strength`` only on ``APPROVED``.
+            ``min_strength`` only on ``APPROVED``. An approval by code of a
+            challenge of ``AnswerMode.OFFLINE`` is not signed: for it the
+            server records ``BIOMETRIC``, the check an offline answer always
+            takes.
     """
 
     status: ChallengeStatus
@@ -246,16 +292,20 @@ class IssueAuthChallengeRequest:
     Attributes:
         opaque_id: The user.
         context: What the user is asked to approve: 16 to 256 bytes of UTF-8
-            text, which the phone shows and the user's signature covers.
+            text, and at most 160 bytes for ``AnswerMode.OFFLINE``, which the
+            phone shows and the user's signature covers.
         min_strength: The weakest unlock an approval may use.
             ``AuthStrength.UNSPECIFIED`` is refused.
         ttl_seconds: How long the challenge stays open: 30 to 300 seconds;
-            ``0`` means 60.
+            ``0`` means 60, or 120 for ``AnswerMode.OFFLINE``.
         location_constraint: An optional geofence.
         match_code: An optional number from 10 to 99 that the user types on
             the phone; ``0`` turns number matching off.
         challenge_id: An optional ULID chosen before the call. When it is
             empty, the server creates the ID.
+        answer_mode: How the user answers. ``AnswerMode.UNSPECIFIED`` is the
+            online ceremony; ``AnswerMode.OFFLINE`` issues a request symbol
+            for each device that can answer offline.
     """
 
     opaque_id: str
@@ -265,6 +315,7 @@ class IssueAuthChallengeRequest:
     location_constraint: LocationConstraint | None = None
     match_code: int = 0
     challenge_id: str = ""
+    answer_mode: AnswerMode = AnswerMode.UNSPECIFIED
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

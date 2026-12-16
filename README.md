@@ -7,7 +7,8 @@
 <p align="center">
   <a href="https://pypi.org/project/ydentifi"><img src="https://img.shields.io/badge/pypi-ydentifi-1BA1C0?style=flat-square" alt="PyPI"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-1BA1C0?style=flat-square" alt="Python Version"></a>
-  <a href="https://github.com/ydentifi/python/releases"><img src="https://img.shields.io/badge/release-v0.1.6-1BA1C0?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/ydentifi/python/releases"><img src="https://img.shields.io/badge/release-v0.2.0-1BA1C0?style=flat-square" alt="Release"></a>
+  <a href="#security"><img src="https://img.shields.io/badge/security-scanned%2016%20Dec%202026-2EA043?style=flat-square" alt="Security: scanned 16 Dec 2026"></a>
   <a href="https://ydentifi.io"><img src="https://img.shields.io/badge/ydentifi-identity%20server-1BA1C0?style=flat-square" alt="Ydentifi"></a>
 </p>
 
@@ -31,13 +32,15 @@ Python 3.11 or later is required. The SDK supports every CPython version the Pyt
 - [Deadlines and cancellation](#deadlines-and-cancellation)
 - [Streams](#streams)
 - [Concurrency](#concurrency)
+- [Security](#security)
+- [Known departures](#known-departures)
 - [API reference](#api-reference)
   - [Users](#users)
     - [create_user](#create_user) · [bulk_create_users](#bulk_create_users) · [get_user](#get_user) · [export_users](#export_users) · [update_user_status](#update_user_status) · [delete_user](#delete_user) · [unlock_user_request_limits](#unlock_user_request_limits)
   - [Devices](#devices)
     - [list_devices_for_user](#list_devices_for_user) · [revoke_device](#revoke_device) · [ban_device](#ban_device) · [unban_device](#unban_device)
   - [Challenges](#challenges)
-    - [issue_auth_challenge](#issue_auth_challenge) · [await_challenge](#await_challenge) · [list_active_challenges](#list_active_challenges)
+    - [issue_auth_challenge](#issue_auth_challenge) · [await_challenge](#await_challenge) · [list_active_challenges](#list_active_challenges) · [submit_offline_answer](#submit_offline_answer)
   - [TOTP](#totp)
     - [issue_user_totp_enrollment](#issue_user_totp_enrollment) · [verify_user_totp](#verify_user_totp)
   - [Enrollment and recovery](#enrollment-and-recovery)
@@ -56,7 +59,7 @@ The client calls a deployment of the Ydentifi server, which is self-hosted. The 
 - **The relying party's certificate and private key**, issued by the deployment's certificate authority.
 - **The deployment's CA bundle**, with which the client verifies the server.
 
-A wrong CA bundle, server name or client certificate fails the TLS handshake, and the call raises `UnavailableError`. When the address resolves to more than one IP address, the error describes the last address tried, and can read as a network fault, such as `Network is unreachable` for an IPv6 address the host cannot reach. The error's text then says that the TLS handshake may have failed. For a CA bundle that did not issue the server's certificate, gRPC writes `CERTIFICATE_VERIFY_FAILED` to standard error; a wrong server name writes nothing there.
+A wrong CA bundle, server name or client certificate fails the TLS handshake, and the call raises `UnavailableError`. When the address resolves to more than one IP address, the error describes the last address tried, and can read as a network fault, such as `Network is unreachable` for an IPv6 address the host cannot reach. The text of every `UnavailableError` that carries no reason therefore ends with a note that the TLS handshake may have failed, whatever the cause: a host name that does not resolve and a refused connection carry the same note. For a CA bundle that did not issue the server's certificate, gRPC writes `CERTIFICATE_VERIFY_FAILED` to standard error; a wrong server name writes nothing there.
 
 The Ydentifi documentation describes how a deployment is run, in the [Quickstart](https://ydentifi.io/docs/quickstart); how relying-party certificates are issued, under [Certificates & PKI](https://ydentifi.io/docs/certificates); and how relying parties and users are managed, under [Manage RPs & users](https://ydentifi.io/docs/manage). The [documentation](https://ydentifi.io/docs) covers the rest, including the [limits and quotas](https://ydentifi.io/docs/limits).
 
@@ -121,23 +124,40 @@ The keyword arguments give the configuration, and the environment supplies what 
 | Variable | Argument | Purpose |
 |---|---|---|
 | `YDFI_SERVER_NAME` | `server_name=` | The name the server's certificate is verified against. Required when the address's host is an IP address |
-| — | `user_agent=` | Replaces the default user agent, `ydentifi-python/<version>` |
-| — | `keepalive_time_seconds=` | The seconds between gRPC keepalive pings from the client, a whole number above 0 |
-| — | `keepalive_timeout_seconds=` | The seconds a keepalive answer is awaited, a whole number above 0 |
-| — | `channel_options=` | Further gRPC channel options, `[(name, value), ...]`. They follow the client's own options, which they cannot replace: the user agent, the verification name and keepalive |
+| — | `user_agent=` | Replaces the default user agent, `ydentifi-python/<version>`. Only the characters from U+0020 to U+007E are allowed |
+| — | `keepalive_time_seconds=` | The seconds between gRPC keepalive pings from the client, a whole number; a value below 10 is raised to 10. The server accepts a ping at most every 300 seconds, and none while no call is open; it closes a connection that pings more often |
+| — | `keepalive_timeout_seconds=` | The seconds a keepalive answer is awaited, a whole number from 0; 0 means 20 |
+| — | `channel_options=` | Further gRPC channel options, `[(name, value), ...]`. They cannot replace the client's own: an option that names the user agent, the verification name, the authority, the refusal of a service config from DNS, a TLS session cache, or a keepalive argument given above, is dropped |
+
+An empty `server_name`, path or `user_agent` counts as not given. The certificate is given by a non-empty `cert_path` or by `cert_pem`; a `key_path` or `key_pem` given without it is ignored, and the certificate then comes from the environment, which gives it only when both `YDFI_TLS_CERT_PATH` and `YDFI_TLS_KEY_PATH` are set.
 
 The constructor raises `ConfigurationError` when:
 
 - the address, the certificate and key, or the CA bundle are missing;
 - a file cannot be read; the error names the file by its base name only, never its directory;
-- the certificate, the key or the CA bundle does not parse, including any one certificate of a chain or bundle, or the key is not the certificate's;
+- the certificate, the key or the CA bundle does not parse, including any one certificate of a chain or bundle, the certificate's key is not RSA, ECDSA or Ed25519, or the key is not the certificate's;
 - a CA bundle is given but holds no certificate;
-- half a pair is given: `cert_path` without `key_path`, `cert_pem` without `key_pem`, or the other way round;
+- the certificate is given without its key: `cert_path` without `key_path`, or `cert_pem` without `key_pem`;
 - the same material is given twice: `cert_path` with `cert_pem`, or `ca_path` with `ca_pem`;
 - the address does not follow the address rule below;
-- the address's host is an IP address and no `server_name` is given.
+- the address's host is an IP address and no `server_name` is given;
+- `server_name` is not a DNS name or an IP address, as the address rule below states;
+- the user agent holds a character outside U+0020 to U+007E;
+- gRPC refuses `channel_options`, as for a value of a type it does not take.
 
-**The address rule.** An address is refused when it is empty, or when it holds any of `/ ? # @` or white space; this also refuses a URL scheme. It has one of three shapes: `[IPv6]:port`, `host:port` with exactly one colon, or a bare host with no colon. Anything else is refused: more than one colon outside brackets, a stray `[` or `]`, brackets that do not hold an IPv6 address, and an empty host. A port is ASCII decimal digits with a value from 1 to 65535; leading zeros are allowed, and an empty port is refused. When the host is an IP address, `server_name` is required and is the verification name. Otherwise the verification name is `server_name` when it is given, and the host, lower-cased, when it is not. Host shapes such as `127.1`, `0x7f.1` or `2130706433` are hostnames under this rule: certificate verification refuses them at the first call, with `UnavailableError`. The address is always resolved through DNS: `unix:443` names the host `unix`, never a local socket.
+The checks run in this order, and the first that fails decides the error: the material given twice; an empty `server_addr`; the address, then `server_name`; the certificate, its file first, then the key's, then the pair; the CA bundle; then the channel's settings. No file is read before the certificate's.
+
+**The address rule.** An address is refused when it is empty, or when it holds any of `/ ? # @` or a white-space character (Unicode's White_Space property); this also refuses a URL scheme. It has one of three shapes: `[IPv6]:port`, `host:port` with exactly one colon, or a bare host with no colon. Anything else is refused: more than one colon outside brackets, a stray `[` or `]`, brackets that do not hold an IPv6 address (a zone, `%` and one or more characters, may follow it), and an empty host. A port is ASCII decimal digits with a value from 1 to 65535; leading zeros are allowed, and an empty port is refused. When the host is an IP address, `server_name` is required and is the verification name. Otherwise the verification name is `server_name` when it is given, and the host, lower-cased by the Unicode simple lowercase mapping, when it is not. Host shapes such as `127.1`, `0x7f.1` or `2130706433` are hostnames under this rule: certificate verification refuses them at the first call, with `UnavailableError`. The address is resolved through DNS, unless a proxy is in use, as described under [Proxies](#proxies); `unix:443` names the host `unix`, never a local socket.
+
+A `server_name` is used as it is given, and is one of: a DNS name of ASCII letters, digits and hyphens, in labels of 1 to 63 characters that neither begin nor end with a hyphen, at most 253 characters long with at most one trailing dot, whose last label is neither all digits nor `0x` followed by hexadecimal digits only; an IPv4 address of four decimal numbers from 0 to 255 without leading zeros; or an IPv6 address without a zone, in brackets or not. Any other name, such as `auth.example.com:443`, `auth_example.com`, `*.example.com` or `127.1`, is refused.
+
+### Proxies
+
+The gRPC library reads an HTTP proxy from the environment, and the client keeps that behavior: `grpc_proxy`, or else `https_proxy`, or else `http_proxy`, names the proxy as an `http://` URL; a value of another scheme is ignored. The names are read in lower case, as written here; on Linux and macOS, `HTTPS_PROXY` in upper case is not read. A user name and password in the URL are sent to the proxy in the clear, as `Proxy-Authorization: Basic`. `no_grpc_proxy`, or else `no_proxy`, lists, separated by commas, the hosts reached without the proxy: a host whose name ends with an entry, or an IP address within an entry written as a CIDR range.
+
+With a proxy in use, the client resolves the proxy's address, not the server's, and asks the proxy with HTTP `CONNECT` for a tunnel to the server's host and port, which the proxy resolves. The TLS handshake then runs through the tunnel with the server itself, and verifies it as it does without a proxy. A proxy that cannot be reached, or that refuses the tunnel, ends the call with `UnavailableError`.
+
+`channel_options` passes gRPC's own proxy options through: `("grpc.enable_http_proxy", 0)` turns the proxy off for one client, and `("grpc.http_proxy", "http://proxy.example:3128")` names its proxy in place of the environment's.
 
 ### What the three certificate inputs are for
 
@@ -147,17 +167,17 @@ Mutual TLS authenticates both ends of the connection. Three inputs serve it:
 - **The private key** (`YDFI_TLS_KEY_PATH`, `key_path`, `key_pem`) proves possession of that certificate. Its file is to be readable by the relying party's process only.
 - **The CA bundle** (`YDFI_TLS_CA_PATH`, `ca_path`, `ca_pem`) works the other way: it lets the client check that it reached the real server. It is required, and the deployment's operator supplies it: the server's certificate comes from the deployment's own CA, and gRPC's bundled public roots, which would trust any server a public CA names for the host, are never used.
 
-The server accepts TLS 1.3 only. gRPC's Python API sets no minimum version on the client's side, so the client would accept TLS 1.2 from a server that offered only that version and held a certificate the CA bundle trusts. The Go SDK sets TLS 1.3 as its minimum.
+The client checks the server's certificate chain against the CA bundle and its name against the verification name. Two limits of gRPC's Python library narrow that check: the client accepts TLS 1.2, and it does not check the server's URI SAN ([Known departures](#known-departures)).
 
 ### Renewing the certificate
 
-A certificate given as files (`cert_path` and `key_path`, or `YDFI_TLS_CERT_PATH` and `YDFI_TLS_KEY_PATH`) is read again at most once a minute, by the next call. When the certificate file holds a new certificate, inside its validity dates, with the key it was issued for, that call and every later one go on a new channel that presents it. The channel it replaces stays open, for the calls still in flight on it, until `close()`; each renewal therefore keeps one more channel until then.
+A certificate given as files (`cert_path` and `key_path`, or `YDFI_TLS_CERT_PATH` and `YDFI_TLS_KEY_PATH`) is read again at most once a minute, by the next call. When the certificate file holds a new certificate, inside its validity dates, with the key it was issued for, that call and every later one go on a new channel that presents it. The channel it replaces stays open for the calls still in flight on it, and is closed when the last of them ends.
 
 Each file is best replaced atomically: a new file is written, then renamed over the old one. The certificates in the file are compared with those in use by their DER encoding; the same certificates, in any PEM layout or line ending, are not a renewal.
 
 The read is made by one call at a time. `Client` holds a lock for it, so calls made meanwhile wait a few milliseconds. `AsyncClient` reads the files in a worker thread (`asyncio.to_thread`) under an `asyncio.Lock`, so the event loop does not wait; the read runs in the loop's default executor, and a call can run past its `timeout` when the application's own work holds every thread of that executor.
 
-A new pair the client does not use is logged at `WARNING` on the `ydentifi._cert_files` logger, under `ydentifi`, once while the same problem lasts: a file that cannot be read, a pair that does not parse or does not match, or a certificate outside its validity dates. A pair whose two files are caught between their two renames does not match, and is read again a minute later. The log names files by their base name only.
+Every read checks the whole pair, the certificate in use included: the certificate file is read, then the key file, the pair is parsed, and the certificate's validity dates are checked. A pair the client does not use is logged at `WARNING` on the `ydentifi._cert_files` logger, under `ydentifi`, once while the same problem lasts: a file that cannot be read, a pair that does not parse or does not match, or a certificate outside its validity dates, the certificate in use once it has expired among them. The client then goes on presenting the certificate in use. The record's message is `certificate files not used; the certificate in use is presented again: <reason>`, and the record carries the certificate file's base name, the key file's and the reason as the attributes `cert`, `key` and `err`. A pair whose two files are caught between their two renames does not match, and is read again a minute later. The log names files by their base name only.
 
 A certificate given as `cert_pem` and `key_pem` is used for the client's lifetime. A new client is built to renew it.
 
@@ -201,28 +221,34 @@ except ydentifi.StatusError as err:
 | `DeviceLimitReachedError` | `FAILED_PRECONDITION` | The user already has 3 active devices. A `FailedPreconditionError` |
 | `TOTPLockedError` | `FAILED_PRECONDITION` | The user's TOTP codes are locked after 100 wrong codes in a row. A `FailedPreconditionError` |
 | `InvalidArgumentError` | `INVALID_ARGUMENT` | A request field failed the server's checks. `field` names it |
-| `UnavailableError` | `UNAVAILABLE` | The server could not be reached, the TLS handshake failed, or the server refuses every call for the deployment's licence |
+| `UnavailableError` | `UNAVAILABLE` | The server could not be reached, the TLS handshake failed, or the server refuses every call for the deployment's license |
 | `AbortedError` | `ABORTED` | A concurrent call on the same user, device or key held a lock too long. Nothing changed, and a retry may succeed |
 | `DeadlineExceededError` | `DEADLINE_EXCEEDED` | The call ran past its `timeout` or past the server's own limit. Also the builtin `TimeoutError`; see [Deadlines and cancellation](#deadlines-and-cancellation) |
-| `CancelledError` | `CANCELLED` | The call was made after `close()`, or a synchronous call was in flight when `close()` ran. Not `asyncio.CancelledError` |
+| `CancelledError` | `CANCELLED` | The call was made after `close()` or while it ran, or a synchronous call was in flight when `close()` ran. Not `asyncio.CancelledError` |
 | `InternalError` | `INTERNAL` | The server failed |
 | `ConfigurationError` | — | The client could not be built. See [Configuration](#configuration). Not a `StatusError` |
 
-Every exception here is a `YdentifiError`. The gRPC code decides the class. Three reasons narrow it: `MAX_DEVICES_REACHED` under `FAILED_PRECONDITION`, `TOTP_LOCKED` under `FAILED_PRECONDITION` and `CHALLENGE_TOO_SOON` under `RESOURCE_EXHAUSTED`. A code not in the table raises a plain `StatusError`.
+Every exception here is a `YdentifiError`. The gRPC code decides the class. Three reasons narrow it: `MAX_DEVICES_REACHED` under `FAILED_PRECONDITION`, `TOTP_LOCKED` under `FAILED_PRECONDITION` and `CHALLENGE_TOO_SOON` under `RESOURCE_EXHAUSTED`. The code `UNIMPLEMENTED` raises `UnimplementedError`, a `StatusError`: a server that does not offer offline approval answers `submit_offline_answer` so; see [submit_offline_answer](#submit_offline_answer). Any other code not in the table raises a plain `StatusError`.
 
-An answer of the server that the client cannot read, such as a time that is not RFC 3339, raises `MalformedResponseError`, a `YdentifiError` that is not a `StatusError`. A server that keeps to its protocol never causes it.
+An answer of the server that the client cannot read, such as a time that is not RFC 3339, raises `MalformedResponseError`, a `YdentifiError` that is not a `StatusError`. A server that keeps to its protocol causes it in one case only: a server that does not offer offline approval answers a request of `AnswerMode.OFFLINE` with an online challenge, and `issue_auth_challenge` refuses that answer; see [The offline ceremony](#the-offline-ceremony).
+
+An offline answer of the wrong form raises `MalformedOfflineAnswerError` before anything is sent; see [submit_offline_answer](#submit_offline_answer). It is a `YdentifiError` and the builtin `ValueError`, and it is not a `StatusError`: the answer is entered again, whereas the server's `InvalidArgumentError` refuses the request itself.
 
 ### StatusError
 
 - `code` is the gRPC status code, a `grpc.StatusCode`.
-- `reason` is the server's reason, an `ErrorReason`, such as `ydentifi.ErrorReason.USER_NOT_FOUND`; `err.reason.name` gives its name. It is `ErrorReason.UNSPECIFIED` when the status carries no detail: a transport error, or a status gRPC raised itself, such as a passed deadline.
+- `reason` is the server's reason, an `ErrorReason`, such as `ydentifi.ErrorReason.USER_NOT_FOUND`; `err.reason.name` gives its name. It is `ErrorReason.UNSPECIFIED` when the status carries no detail: a transport error, or a status gRPC raised itself, such as a passed deadline. A passed deadline gives `SERVER_TIMEOUT` instead when the server's own answer arrives first.
 - `message` is the status message.
 - `trace_id` is the call's W3C trace ID, 32 hex characters, when the server attached one. The deployment's operators find the call in the server's logs by it.
 - `field` is the request field that failed a check, named as the server's API names it: `totp_code` for the `code` argument of `verify_user_totp`, `location_constraint.radius_m` for `radius_meters`.
-- `subject` is what the call referred to, as the call named it: the opaque ID on `USER_NOT_FOUND`, the device ID on `DEVICE_NOT_FOUND`. On `RATE_LIMIT_EXCEEDED` from a per-user limit and on `CHALLENGE_TOO_SOON`, it is `<relying party ID>:<opaque ID>`; for the limit on `unlock_user_request_limits`, it is `unlock_guard:<relying party ID>:<opaque ID>`.
+- `subject` is what the call referred to, as the call named it: the opaque ID on a refusal about the user, such as `USER_NOT_FOUND` or `NO_OFFLINE_DEVICE_FOR_USER`; the device ID on `DEVICE_NOT_FOUND`; the challenge ID on `CHALLENGE_NOT_FOUND`, `ANSWER_MODE_MISMATCH` and `CHALLENGE_ALREADY_TERMINAL`. On `RATE_LIMIT_EXCEEDED` from a per-user limit and on `CHALLENGE_TOO_SOON`, it is `<relying party ID>:<opaque ID>`; for the limit on `unlock_user_request_limits`, it is `unlock_guard:<relying party ID>:<opaque ID>`. The `USER_LOCKED` of `submit_offline_answer` names the opaque ID of the challenge's user, which the call does not send.
 - `auto_expires_at` is set on `RATE_LIMIT_EXCEEDED` from a per-user limit and on `CHALLENGE_TOO_SOON`: the UTC `datetime` from which the call is admitted again. A retry before then is refused. It is `None` when the server attached none.
 
-`str(err)` is the message, followed by the trace ID when there is one. A `StatusError` survives `pickle`, so it can cross a process boundary.
+`str(err)` is the message, followed by the trace ID when there is one. It does not begin with `ydentifi: `, as the other Ydentifi SDKs' texts do, nor does the text of any other `YdentifiError`: a Python traceback names the exception's class and module, `ydentifi._errors.NotFoundError`, before the text. A `StatusError` survives `pickle`, so it can cross a process boundary.
+
+The gRPC error a `StatusError` is made from is its `__cause__`, a `grpc.RpcError`: its `code()`, `details()` and `trailing_metadata()` give the status, and `grpc_status.rpc_status.from_call` reads the status details from it. A `StatusError` the client makes itself, with no gRPC error behind it, has no `__cause__`: the `CancelledError` of a call made after `close()`, and, from `AsyncClient`, the errors of the two statuses below, which grpc.aio does not raise as a `grpc.RpcError`.
+
+A status code above 16, which gRPC does not name, raises a plain `StatusError` of code `UNKNOWN`; from `Client`, gRPC replaces the message with one of its own ([Known departures](#known-departures)). A response that does not decode raises `InternalError`, with the message `Exception deserializing response!`.
 
 ### Errors any call can return
 
@@ -233,24 +259,28 @@ The tables under each method list that method's own errors. Any call can also ra
 | `UnavailableError` | — | The server cannot be reached, or the TLS handshake refused the certificate: a CA the deployment does not use issued it, or it has expired. The handshake fails before any gRPC status exists, so there is no reason |
 | `UnavailableError` | `LICENSE_USER_CAP_REACHED` | The deployment holds over 110% of its licensed seats. Every call is refused until its operator acts |
 | `UnavailableError` | `SERVER_UNAVAILABLE` | The server cannot read its own seat counts, so it refuses rather than guess |
-| `UnavailableError` | `SERVER_UNAVAILABLE` | The server's database did not answer in time, as when it is overloaded. Retry with backoff |
+| `UnavailableError` | `SERVER_TIMEOUT` | The server's database did not answer in time, as when it is overloaded. Retry with backoff |
 | `UnauthenticatedError` | `MTLS_CERT_REFUSED` | The certificate passed the handshake but names no relying party the server knows |
 | `UnauthenticatedError` | `MTLS_CERT_EXPIRED` | The certificate expired after the connection opened. See [Renewing the certificate](#renewing-the-certificate) |
 | `PermissionDeniedError` | `PERMISSION_DENIED` | The deployment's operator has disabled the relying party |
-| `FailedPreconditionError` | `LICENSE_EXPIRED` | The deployment's licence expired more than 30 days ago |
-| `InvalidArgumentError` | `INVALID_ARGUMENT` | An ID is malformed: an opaque ID that is not 64 lowercase hex characters, a device ID that is not a UUID, a permanent ID over 256 bytes or not printable ASCII. `field` names it |
+| `FailedPreconditionError` | `LICENSE_EXPIRED` | The deployment's license expired more than 30 days ago |
+| `FailedPreconditionError` | `LICENSE_VIOLATED` | The deployment's license has a policy version this server does not support. Every call is refused until its operator installs a license the server supports |
+| `InvalidArgumentError` | `INVALID_ARGUMENT` | An ID is malformed: an opaque ID that is not 64 lowercase hex characters, a device ID that is not a UUID, a permanent ID over 256 bytes or not printable ASCII. `field` names it. The `device_id` of `submit_offline_answer` is the exception: it is evaluated as part of the answer; see there |
 | `AbortedError` | `SERVER_UNAVAILABLE` | A concurrent call on the same user, device or key held a lock for over 5 seconds. Nothing changed, and a retry may succeed |
-| `DeadlineExceededError` | — | The call ran past its `timeout`, or past 30 seconds, the server's limit for a call that is not a stream |
-| `CancelledError` | — | The call was made after `close()`, or a synchronous call was in flight when `close()` ran |
-| `InternalError` | — | The server failed. The message carries the trace ID: `YDFI_ERROR_SERVER_INTERNAL [<trace ID>]` |
+| `DeadlineExceededError` | — | The call ran past its `timeout`, and the client ended it |
+| `DeadlineExceededError` | `SERVER_TIMEOUT` | The call ran past 30 seconds, the server's limit for a call that is not a stream, or the server ended it at its `timeout` before the client did |
+| `CancelledError` | — | The call was made after `close()` or while it ran, or a synchronous call was in flight when `close()` ran |
+| `InternalError` | `SERVER_INTERNAL` | The server failed. The message carries the trace ID: `YDFI_ERROR_SERVER_INTERNAL [<trace ID>]` |
 | `InternalError` | `SERVER_INTERNAL` | The server could not read the relying party's record to authenticate the call |
 
 The SDK never retries a call itself.
 
-Some errors are Python's own, raised before any request is sent:
+Some errors are Python's own. The client raises them itself, before any request is sent and before it looks at its own state, so a closed client raises them in place of `CancelledError`. Each method checks its arguments in the order of its parameters; `issue_auth_challenge` checks `opaque_id`, `challenge_id`, `ttl_seconds`, `match_code`, then `radius_meters`. Under asyncio, and for the streaming methods, the error is raised when the call starts.
 
-- A `str` argument holding a lone surrogate, which has no UTF-8 encoding, raises the `UnicodeEncodeError` that protobuf raises. Under asyncio, and for the streaming methods, it is raised when the call starts.
-- A call that reaches the channel while `close()` closes it, on another thread, may raise the `ValueError` gRPC raises for a closed channel.
+- A `str` argument holding a lone surrogate, which has no UTF-8 encoding, raises `UnicodeEncodeError`; its reason ends with the argument's name, such as `surrogates not allowed in opaque_id`.
+- An `int` argument that the request's 32-bit field cannot carry, below 0 or of 2^32 or more, such as `ttl_seconds` or `count`, raises `ValueError`, which names the argument. So does an enum value outside the 32-bit signed range.
+- An argument of another type raises `TypeError`: `bytes` where text is due, a `float` or a `bool` where an `int` is due, or an enum value given by its name.
+- `None` for a text argument is the empty text.
 
 ---
 
@@ -270,9 +300,9 @@ Each limit holds a number of tries and earns them back one at a time. The deploy
 | `unlock_user_request_limits` | 3, one back every 10 min | the same | the same |
 
 - A limit that runs out refuses for at least 30 minutes, or until it has earned a try back if that takes longer.
-- An approved challenge gives the user's challenge tries back in full. A denial, a dismissal or an expiry does not.
+- An approved challenge gives the user's challenge tries back in full, whether approved on the phone's connection or by an offline answer. A denial, a dismissal, a wrong offline answer or an expiry does not.
 - `issue_auth_challenge` raises `ChallengeTooSoonError` while the user's newest challenge is still open and under 15 seconds old. That costs no try. An answer or an expiry admits the next challenge at once.
-- A request that fails the server's checks (`INVALID_ARGUMENT`) costs no try on any call.
+- A request that fails the server's checks (`INVALID_ARGUMENT`) costs no try, except a `challenge_id` already used for a different request, which costs one.
 - `unlock_user_request_limits` gives a user all the user's tries back. It has a limit of its own, per user.
 - There is no limit on the relying party as a whole.
 
@@ -282,9 +312,9 @@ Other bounds:
 |---|---|
 | Active devices per user | 3 |
 | Users per relying party | Set by the deployment's operator (`MAX_USERS_REACHED`) |
-| Challenge lifetime (`ttl_seconds`) | 30 to 300 seconds; 0 means 60 |
+| Challenge lifetime (`ttl_seconds`) | 30 to 300 seconds; 0 means 60, or 120 for `AnswerMode.OFFLINE` |
 | Invite lifetime (`ttl_seconds`) | 60 to 600 seconds; 0 means 300 |
-| Challenge context | 16 to 256 bytes; see [issue_auth_challenge](#issue_auth_challenge) |
+| Challenge context | 16 to 256 bytes; see [issue_auth_challenge](#issue_auth_challenge); at most 160 bytes for `AnswerMode.OFFLINE` |
 | Invite context | Up to 256 bytes |
 | Geofence radius | 50 to 500,000 meters |
 | Match code | 0 (off) or 10 to 99 |
@@ -301,7 +331,8 @@ Other bounds:
 Every method takes a keyword-only `timeout`, in seconds. A call still running when it passes raises `DeadlineExceededError`, which is also the builtin `TimeoutError`.
 
 - A call that is not a stream defaults to 30 seconds, the server's own limit.
-- `export_users`, `bulk_create_users` and `await_challenge` default to `None`: no limit of the client's own. The server ends a wait on a challenge 5 seconds after the challenge expires.
+- `export_users`, `bulk_create_users` and `await_challenge` default to `None`: no limit of the client's own. The server ends a wait on a challenge up to 5 seconds after the challenge expires.
+- Every stream is best given a `timeout`, since a connection the network drops without a signal leaves a stream with none waiting without end. For `await_challenge`, the challenge's lifetime plus a margin serves, such as 70 seconds for a lifetime of 60 seconds; for `export_users` and `bulk_create_users`, a bound on the time the whole read may take.
 - On a stream, the `timeout` covers the whole stream, from its start to its last item, not each item.
 - `None` means no limit. A negative `timeout` is a deadline already passed, and the call fails with `DeadlineExceededError` before it is sent. A `timeout` of 0 sets the deadline to the moment the call starts: gRPC may then still send the call and return its answer.
 
@@ -313,6 +344,8 @@ with contextlib.closing(client.await_challenge(challenge_id, timeout=70)) as fra
 ```
 
 Under asyncio, `asyncio.timeout` and `asyncio.wait_for` bound a call too; on timeout they raise the builtin `TimeoutError`, not a `StatusError`. A task cancelled during a call raises `asyncio.CancelledError`, which the SDK does not rewrite, and the call is cancelled on the server. A call that is in flight when `AsyncClient.close()` runs also raises `asyncio.CancelledError` in the task that awaits it, so that task ends cancelled although nothing called its `cancel()`; inside a `TaskGroup`, the group then exits without an error.
+
+The end of a call ends the client's wait, but not always the server's work. Once the server has begun their work, `update_user_status`, `delete_user`, `revoke_device`, `ban_device`, `unban_device`, `verify_user_totp`, `issue_enrollment_invite` and `issue_recovery_invite` keep running on the server after the call's deadline or cancellation, for at most 10 seconds. `submit_offline_answer` does the same from the moment the server writes the answer. A deadline or a cancellation of one of them, whatever error reports it, therefore does not mean that nothing changed: the outcome is unknown, and the state is read before the call is repeated.
 
 ---
 
@@ -348,11 +381,38 @@ A generator that is left open holds its stream until it is garbage-collected. Af
 
 ## Concurrency
 
-`Client` is safe to share between threads, and `AsyncClient` between the tasks of one event loop. One instance per identity server is enough; one gRPC channel carries every call. `close()` may be called more than once: the first call closes the channel, and the channels renewals replaced. A call made after `close()` raises `CancelledError`.
+`Client` is safe to share between threads, and `AsyncClient` between the tasks of one event loop. One instance per identity server is enough; one gRPC channel carries every call. `close()` may be called more than once: the first call closes the channel, and any channel a renewal replaced that still carries calls. A call made after `close()` raises `CancelledError`.
 
 An `AsyncClient` belongs to the event loop that runs when it is built, so it is built inside a coroutine of that loop. Built where no event loop runs, such as before `asyncio.run`, it raises `RuntimeError`, on every supported Python version.
 
 A generator is read by one thread or task at a time.
+
+---
+
+## Security
+
+Scanned on 16 December 2026, against the advisory databases of that day.
+
+| Scan | Tool | Result |
+|---|---|---|
+| Vulnerabilities in the dependencies | [OSV-Scanner](https://google.github.io/osv-scanner/) v2.6.0 · [OSV.dev](https://osv.dev) | 🟢 No issues found in 7 packages |
+| Licences of the dependencies | [SBOM](https://github.com/ydentifi/python/blob/v0.2.0/security/sbom.cdx.json) | 🟢 7 packages: Apache-2.0 (2), BSD-3-Clause (2), Apache-2.0 OR BSD-3-Clause (1), MIT-0 (1), PSF-2.0 (1) |
+| Secrets in the published files | [betterleaks](https://github.com/betterleaks/betterleaks) v1.9.0 | 🟢 No leaks found |
+| Static analysis | [Ruff](https://docs.astral.sh/ruff/) 0.17.6 · [flake8-bandit rules (S)](https://docs.astral.sh/ruff/rules/#flake8-bandit-s) | 🟢 All checks passed |
+
+🟢 Nothing found · 🟡 Found, and does not affect this release: the [VEX](https://github.com/ydentifi/python/blob/v0.2.0/security/vex.openvex.json) states why · 🔴 Found, and affects this release
+
+Vulnerabilities are to be reported to [security@ydentifi.io](mailto:security@ydentifi.io); for reference, see our [security policy](https://ydentifi.io/legal/security). [SECURITY.md](https://github.com/ydentifi/python/blob/v0.2.0/SECURITY.md) holds the SBOM, the VEX and how to verify this release.
+
+---
+
+## Known departures
+
+The client differs from the Ydentifi clients in other languages in three points, each because of a limit of gRPC's Python library:
+
+- **TLS 1.2 is accepted.** The server accepts TLS 1.3 by default; its operator can lower the floor to TLS 1.2, which gives up the post-quantum key exchange. gRPC's Python API sets no minimum version on the client's side, so the client accepts TLS 1.2 from a server that offers only that version and holds a certificate the CA bundle trusts. The Go SDK sets TLS 1.3 as its minimum.
+- **The server's URI SAN is not checked.** The server's certificate carries a URI SAN that names a Ydentifi server. gRPC's Python API has no hook through which the client could check the certificate the server presents, so any certificate the deployment's CA issues for the verification name passes as the server's.
+- **A status code above 16 becomes `UNKNOWN`.** gRPC's Python library keeps no number for a code it does not name. The call raises a plain `StatusError` of code `UNKNOWN`, and the status details are not read. From `Client`, the message is the one gRPC writes in place of the server's; from `AsyncClient`, it is the server's message.
 
 ---
 
@@ -364,7 +424,7 @@ IDs:
 
 - An **opaque ID** names a user: 64 lowercase hex characters. It is the only handle the server keeps for a user, so the relying party stores it against its own user record. It carries no meaning.
 - A **device ID** names one enrollment of one phone: a UUID.
-- A **permanent ID** names the phone itself. It is the same under every relying party and every deployment.
+- A **permanent ID** names one user's phone: 32 lowercase hex characters. It stands in for the ID the authenticator app on the phone reports, which the server never gives out. It is the same for the user's phone under one relying party and one deployment, and differs for another user, another relying party and another deployment; the app installed again may report a new ID, which gives the phone a new permanent ID.
 - A **challenge ID** names a challenge: a 26-character ULID.
 
 ### Users
@@ -373,7 +433,7 @@ IDs:
 
 Creates an anonymous user of the relying party.
 
-```python
+```python signature
 def create_user(self, *, timeout: float | None = 30.0) -> str: ...
 ```
 
@@ -388,7 +448,7 @@ def create_user(self, *, timeout: float | None = 30.0) -> str: ...
 **Behavior**
 
 - Every call creates a new user. There is no upsert.
-- The server runs at most 4 `create_user` calls at once for one relying party. The rest wait, and a call that waits past 30 seconds raises `DeadlineExceededError`. Many users are created with `bulk_create_users`.
+- Each server runs at most 4 user creations at once for one relying party: `create_user` calls and the 500-user chunks of `bulk_create_users` share them. The rest wait, and a call that waits past 30 seconds raises `DeadlineExceededError`. Many users are created with `bulk_create_users`.
 
 ---
 
@@ -396,7 +456,7 @@ def create_user(self, *, timeout: float | None = 30.0) -> str: ...
 
 Creates many users in one streamed call, as when an existing user base moves onto Ydentifi.
 
-```python
+```python signature
 def bulk_create_users(
     self, count: int, idempotency_key: str, *, timeout: float | None = None
 ) -> Generator[str, None, None]: ...
@@ -437,7 +497,7 @@ print(len(created), "of 1000")
 
 Returns one user.
 
-```python
+```python signature
 def get_user(self, opaque_id: str, *, timeout: float | None = 30.0) -> User: ...
 ```
 
@@ -455,7 +515,7 @@ def get_user(self, opaque_id: str, *, timeout: float | None = 30.0) -> User: ...
 
 Streams every user of the relying party, 500 to a page, for exports and for reconciliation with the relying party's own records.
 
-```python
+```python signature
 def export_users(
     self, start_after_id: str = "", *, timeout: float | None = None
 ) -> Generator[User, None, None]: ...
@@ -484,7 +544,7 @@ def export_users(
 
 Locks or unlocks a user.
 
-```python
+```python signature
 def update_user_status(
     self, opaque_id: str, status: UserStatus, *, timeout: float | None = 30.0
 ) -> None: ...
@@ -513,7 +573,7 @@ def update_user_status(
 
 Deletes a user, with the user's devices and challenges.
 
-```python
+```python signature
 def delete_user(self, opaque_id: str, *, timeout: float | None = 30.0) -> None: ...
 ```
 
@@ -525,7 +585,7 @@ def delete_user(self, opaque_id: str, *, timeout: float | None = 30.0) -> None: 
 
 **Behavior**
 
-- The user's bans stay. `unban_device` with the phone's `permanent_id` lifts one later.
+- The user's bans stay, and stay the user's: another user may enroll the phone. `unban_device` with the deleted user's `opaque_id` and the phone's `permanent_id` lifts one later.
 - A wait in progress on one of the user's challenges is not woken by the deletion: it ends with an `EXPIRED` frame when the challenge expires, up to 5 seconds later.
 - An opaque ID is never reused.
 
@@ -535,7 +595,7 @@ def delete_user(self, opaque_id: str, *, timeout: float | None = 30.0) -> None: 
 
 Gives a user back every try of every [per-user limit](#limits).
 
-```python
+```python signature
 def unlock_user_request_limits(self, opaque_id: str, *, timeout: float | None = 30.0) -> None: ...
 ```
 
@@ -562,7 +622,7 @@ A user may have 3 active devices. No call returns a device's history; the deploy
 
 Lists a user's devices.
 
-```python
+```python signature
 def list_devices_for_user(
     self, opaque_id: str, *, timeout: float | None = 30.0
 ) -> list[Device]: ...
@@ -578,7 +638,7 @@ def list_devices_for_user(
 
 **Behavior**
 
-- Each device carries its phone's permanent ID. It is the same under every relying party and every deployment, so relying parties that compare their lists can link one phone's users.
+- Each device carries its phone's permanent ID for the user. It differs for every user, relying party and deployment, so relying parties that compare their lists cannot link one phone's users by it, and one phone enrolled for 2 users has 2 permanent IDs.
 
 ---
 
@@ -586,7 +646,7 @@ def list_devices_for_user(
 
 Revokes one device. It can no longer sign in or approve, and the user's open challenges end if the device was active.
 
-```python
+```python signature
 def revoke_device(
     self, opaque_id: str, device_id: str, *, timeout: float | None = 30.0
 ) -> None: ...
@@ -608,9 +668,9 @@ def revoke_device(
 
 #### ban_device
 
-Bans a phone from the relying party: it cannot enroll again under any of the relying party's users.
+Bans a phone for one user of the relying party: the user cannot enroll it again.
 
-```python
+```python signature
 def ban_device(
     self, opaque_id: str, device_id: str, reason: str, *, timeout: float | None = 30.0
 ) -> int: ...
@@ -618,10 +678,10 @@ def ban_device(
 
 **Parameters**
 
-- `device_id` — one of the user's devices. The ban falls on its phone.
+- `device_id` — one of the user's devices. The ban falls on its phone, for this user.
 - `reason` — a note on why, up to 512 bytes, such as `"reported stolen"`.
 
-**Returns** how many active devices on that phone the ban moved to `DeviceStatus.BANNED`: 0 or 1, since a phone is active under one of the relying party's users at a time.
+**Returns** how many of the user's active devices on that phone the ban moved to `DeviceStatus.BANNED`: 0 or 1, since a phone is active at most once for one user.
 
 **Errors**
 
@@ -632,9 +692,10 @@ def ban_device(
 
 **Behavior**
 
-- The ban is on the phone's permanent ID, not on one enrollment.
+- The ban is on the phone's permanent ID for the user, not on one enrollment.
 - Banning a phone that is already banned succeeds and changes nothing.
-- A device that is no longer active keeps its status, and the call returns 0; its phone is banned all the same. No call lists the relying party's bans.
+- When the ban moves the user's active device, the user's challenges still waiting for an answer end `EXPIRED` and the call returns 1. A device that is no longer active keeps its status, its phone is banned for the user all the same, and the call returns 0. No call lists the relying party's bans.
+- A ban reaches no other user: another user's device on the same phone keeps its status, and another user may enroll the phone.
 - A ban applies to the relying party that made it only.
 - The user's TOTP secret is not replaced, as for `revoke_device`; the secret is replaced after the ban, not before.
 
@@ -642,9 +703,9 @@ def ban_device(
 
 #### unban_device
 
-Lifts the ban on a phone, named by one of its device IDs or by its permanent ID.
+Lifts a user's ban on a phone, named by one of the user's device IDs or by its permanent ID.
 
-```python
+```python signature
 def unban_device(
     self,
     opaque_id: str,
@@ -657,8 +718,8 @@ def unban_device(
 
 **Parameters**
 
-- `device_id` — one of the user's devices; the ban on its phone is lifted.
-- `permanent_id` — the phone's permanent ID, as `list_devices_for_user` returned it: up to 256 bytes of printable ASCII. With a permanent ID the server does not look the user up, but `opaque_id` must still be well formed.
+- `device_id` — one of the user's devices; the user's ban on its phone is lifted.
+- `permanent_id` — the phone's permanent ID, as `list_devices_for_user` returned it for the user: up to 256 bytes of printable ASCII. With a permanent ID the server does not look the user up, but `opaque_id` must still be well formed, and must be the banned user's: under another user's, the call succeeds and lifts nothing.
 
 Exactly one of the two is given. The SDK sends what it is given, and the server refuses both and neither with `InvalidArgumentError`, `field` `device_id`; a malformed permanent ID is refused with `field` `permanent_id` (see [Errors any call can return](#errors-any-call-can-return)).
 
@@ -670,21 +731,21 @@ Exactly one of the two is given. The SDK sends what it is given, and the server 
 
 **Behavior**
 
-- The banned devices on that phone go to `DeviceStatus.INACTIVE`, not active: the user enrolls the phone again.
+- The user's banned devices on that phone go to `DeviceStatus.INACTIVE`, not active: the user enrolls the phone again.
 - Unbanning a phone that is not banned succeeds and changes nothing.
-- Deleting a user deletes the user's devices but keeps the ban, so after `delete_user` no device ID is left: the permanent ID names the phone.
+- Deleting a user deletes the user's devices but keeps the ban, so after `delete_user` no device ID is left: the permanent ID names the phone, with the deleted user's `opaque_id`.
 
 ---
 
 ### Challenges
 
-A challenge asks the user to approve something on the user's phone. `issue_auth_challenge` issues it, and `await_challenge` reads the answer.
+A challenge asks the user to approve something on the user's phone. `issue_auth_challenge` issues it, and `await_challenge` reads the answer. A challenge of the offline ceremony, in which the phone needs no network connection, is answered at the relying party's terminal and submitted with `submit_offline_answer`.
 
 #### issue_auth_challenge
 
-Issues a challenge to the user's phones.
+Issues a challenge to the user: to the user's phones in the online ceremony, or as request symbols for the relying party's terminal in the offline ceremony.
 
-```python
+```python signature
 def issue_auth_challenge(
     self, req: IssueAuthChallengeRequest, *, timeout: float | None = 30.0
 ) -> Challenge: ...
@@ -693,14 +754,15 @@ def issue_auth_challenge(
 **Parameters**, in `IssueAuthChallengeRequest`, passed by keyword:
 
 - `opaque_id: str` — the user.
-- `context: bytes` — **required.** What the user is asked to approve, as UTF-8 text the phone shows: 16 to 256 bytes, such as `"Approve a transfer of $1,000 to ACME Corp".encode()`. The user's signature covers it. [The challenge text](#the-challenge-text) lists what is refused.
+- `context: bytes` — **required.** What the user is asked to approve, as UTF-8 text the phone shows: 16 to 256 bytes, such as `"Approve a transfer of $1,000 to ACME Corp".encode()`, and at most 160 bytes for `AnswerMode.OFFLINE`. The user's signature covers it. [The challenge text](#the-challenge-text) lists what is refused.
 - `min_strength: AuthStrength` — **required.** The weakest unlock an approval may use: `AuthStrength.DEVICE_ACCESS` (biometric or passcode) or `AuthStrength.BIOMETRIC` (biometric only). An approval always meets it; a decline is not held to it.
-- `ttl_seconds: int = 0` — how long the challenge stays open: 30 to 300 seconds. 0 means 60.
+- `ttl_seconds: int = 0` — how long the challenge stays open: 30 to 300 seconds. 0 means 60, or 120 for `AnswerMode.OFFLINE`.
 - `match_code: int = 0` — optional number matching. The relying party shows this number, 10 to 99, on its own screen, and the user types it on the phone before approving. 0 turns it off.
 - `location_constraint: LocationConstraint | None = None` — an optional geofence; see [LocationConstraint](#locationconstraint).
 - `challenge_id: str = ""` — an optional ULID chosen before the call, so that a retry after a lost response cannot create a second challenge. Empty lets the server create the ID.
+- `answer_mode: AnswerMode = AnswerMode.UNSPECIFIED` — how the user answers. `AnswerMode.UNSPECIFIED` is the online ceremony. `AnswerMode.OFFLINE` is the offline ceremony; see [The offline ceremony](#the-offline-ceremony).
 
-**Returns** a [`Challenge`](#challenge). `qr_encoded` is a link to the challenge, rendered as a QR code exactly as given; a phone that scans it opens the challenge. The user's enrolled phones also receive the challenge without a scan.
+**Returns** a [`Challenge`](#challenge). In the online ceremony, the user's enrolled phones receive the challenge. In the offline ceremony, `offline_targets` holds a request symbol for each phone of the user that can answer offline.
 
 **Errors**
 
@@ -709,27 +771,46 @@ def issue_auth_challenge(
 | `NotFoundError` | `USER_NOT_FOUND` | No user of the relying party has that opaque ID. `subject` is the opaque ID sent |
 | `NotFoundError` | `NO_ACTIVE_DEVICE_FOR_USER` | The user has no active device |
 | `FailedPreconditionError` | `USER_LOCKED` | The user is locked |
+| `FailedPreconditionError` | `NO_OFFLINE_DEVICE_FOR_USER` | `answer_mode` is `AnswerMode.OFFLINE`, and none of the user's active devices can answer offline. `subject` is the opaque ID sent. No try was spent; the user is asked by the online ceremony or by TOTP instead |
 | `FailedPreconditionError` | `DEVICE_INCAPABLE` | None of the user's active devices can meet `min_strength`, as when a biometric is asked for and no phone has one set up |
 | `InvalidArgumentError` | `MIN_STRENGTH_REQUIRED` | `min_strength` is `AuthStrength.UNSPECIFIED` |
-| `InvalidArgumentError` | `INVALID_ARGUMENT` | A field is out of bounds or malformed: `context` (see below), `ttl_seconds`, `match_code`, the geofence, or a `challenge_id` that is not an uppercase ULID. Or `challenge_id` was already used for a different request. `field` names it |
+| `InvalidArgumentError` | `INVALID_ARGUMENT` | A field is out of bounds or malformed: `context` (see below), `ttl_seconds`, `match_code`, the geofence, an `answer_mode` the server does not define, or a `challenge_id` that is not an uppercase ULID. For `AnswerMode.OFFLINE`, also a geofence, a `match_code` other than 0, or a `context` over 160 bytes. Or `challenge_id` was already used for a different request. `field` names it |
 | `AlreadyExistsError` | `CHALLENGE_ALREADY_EXISTS` | `challenge_id` was already used for this same request: the retry found the challenge issued before |
 | `ChallengeTooSoonError` | `CHALLENGE_TOO_SOON` | The user's newest challenge is still open and under 15 seconds old. No try was spent. A retry succeeds after `auto_expires_at`, or once the user answers |
 | `ResourceExhaustedError` | `RATE_LIMIT_EXCEEDED` | The user's challenge tries are spent; see [Limits](#limits) |
 
-Each challenge issued costs one of the user's tries. So do these refusals: `USER_LOCKED`, `DEVICE_INCAPABLE`, and a reused `challenge_id` (`CHALLENGE_ALREADY_EXISTS`, or `INVALID_ARGUMENT` for a different request). An unknown user, a user with no active device, and `ChallengeTooSoonError` cost none.
+Each challenge issued costs one of the user's tries. So do these refusals: `USER_LOCKED`, `DEVICE_INCAPABLE`, and a reused `challenge_id` (`CHALLENGE_ALREADY_EXISTS`, or `INVALID_ARGUMENT` for a different request). An unknown user, a user with no active device, a user with no device that can answer offline (`NO_OFFLINE_DEVICE_FOR_USER`), and `ChallengeTooSoonError` cost none.
 
 **Behavior**
 
-- A reused `challenge_id` is the same request when the user, `context`, `min_strength`, `match_code` and geofence are the same; `ttl_seconds` is not compared.
+- A reused `challenge_id` is the same request when the user, `context`, `min_strength`, `match_code`, geofence and `answer_mode` are the same; `ttl_seconds` is not compared.
 - A phone that reports only a biometric can answer `DEVICE_ACCESS` challenges only by biometric; when every active phone reports so, `DEVICE_ACCESS` is refused with `DEVICE_INCAPABLE` too. A phone whose report is older than 24 hours is not held to it.
 - An approval with a weaker unlock than `min_strength` is refused at the phone. The challenge stays open until another answer or its expiry.
 - Only the phones active when the challenge was issued can answer it.
 
-**Accessibility.** `AuthStrength.BIOMETRIC` accepts a biometric only, with no passcode. Some people cannot use one, for medical or physical reasons, or for a while after an injury. A relying party that keeps a flag on its own user record can ask those users for `AuthStrength.DEVICE_ACCESS`, which accepts the passcode. Ydentifi never sees the flag.
+**Accessibility.** `AuthStrength.BIOMETRIC` accepts a biometric only, with no passcode. Some people cannot use one, for medical or physical reasons, or for a while after an injury. A relying party that keeps a flag on its own user record can ask those users for `AuthStrength.DEVICE_ACCESS`, which accepts the passcode. Ydentifi never sees the flag. The passcode is accepted in the online ceremony only: a challenge of the offline ceremony is always answered after a biometric check, whatever `min_strength` asks.
+
+##### The offline ceremony
+
+In the offline ceremony the phone needs no network connection. The relying party's terminal shows a request symbol, the user's phone scans it, and the answer returns to the terminal as a code of 8 digits that the user types, or as an answer symbol that the terminal's reader reads. The relying party submits it with [`submit_offline_answer`](#submit_offline_answer).
+
+- The terminal needs a display that can show one QR code, and a keypad, a QR reader, or both.
+- The targets are the user's active devices that hold an offline key, at most 3, in enrollment order. A phone holds one where its application made one at enrollment.
+- With two or more targets, the terminal lets the user choose the phone, labelled by `name` and `model`, and, where two look alike, by the first four characters of `device_id`, which the phone also shows. With one target, its symbol is shown at once. `name` and `model` are not checked by the server: the terminal shows them as untrusted text, escaped for the page or screen that shows them.
+- `qr_encoded` is drawn unchanged, as one QR code in alphanumeric mode. The terminal keeps the `device_id` of the symbol it shows: that device is named when the answer is submitted.
+- `context` is at most 160 bytes, besides the rules of [The challenge text](#the-challenge-text), and is refused where the phone would not show it as its bytes: the flags of England, Scotland and Wales, whose tag characters the phone's display drops, and U+180E in a Mongolian word, which an online challenge may carry. A geofence, and a `match_code` other than 0, are refused.
+- The phone answers only after a biometric check, with no passcode, whatever `min_strength` asks: `AuthStrength.DEVICE_ACCESS` admits the passcode in the online ceremony only.
+- A `ttl_seconds` of 0 means 120 seconds.
+- The challenge is not sent to the phone over its connection. `await_challenge` reports its outcome as for any challenge, and `list_active_challenges` lists it while it is open.
+- A retry under the same `challenge_id` raises `AlreadyExistsError` and returns no symbols: the symbols of a challenge are made once.
+
+**The terminal's session.** Each challenge is bound to the terminal session that issued it. The relying party keeps the challenge ID, and the device ID of the symbol shown, with that session on its own server, and submits an answer for that session only. The challenge ID is printed in the request symbol and is not a secret: an endpoint that takes a challenge ID and an answer from a browser without that binding lets anyone end another user's challenge, or guess at its code. When the session ends or is abandoned, no further answer is taken for its challenge, which then expires.
+
+A server that does not offer offline approval issues an online challenge for a request of `AnswerMode.OFFLINE`, and its answer names the online mode. `issue_auth_challenge` refuses that answer with `MalformedResponseError`, which is not a `StatusError`. The online challenge that server issued runs to its expiry. An answer of `AnswerMode.OFFLINE` with no target, or with a target whose `qr_encoded` is not `YOC:` followed by Base45 characters, is refused in the same way: the terminal has no symbol it may draw.
 
 ##### The challenge text
 
-`context` is shown to the user, and the user's signature commits to its bytes. The server therefore refuses text a phone might show as something other than its bytes. It must hold 16 to 256 bytes, not counting white space and characters that draw a blank, and at least one letter, digit or emoji. Judged against Unicode 17.0, it is refused if it holds:
+`context` is shown to the user, and the user's signature commits to its bytes. The server therefore refuses text a phone might show as something other than its bytes. It must hold at most 256 bytes, every byte counted, and at least 16 bytes besides white space and characters that draw a blank, and at least one letter, digit or emoji. Judged against Unicode 17.0, it is refused if it holds:
 
 - bytes that are not UTF-8, or text not in Unicode NFC;
 - a control character, tabs and line breaks included, or U+2028 or U+2029;
@@ -739,7 +820,7 @@ Each challenge issued costs one of the user's tries. So do these refusals: `USER
 - a zero-width joiner or non-joiner outside an emoji sequence Unicode recommends or the words of a script it shapes;
 - a variation selector outside a sequence that selects a glyph, or any ideographic variation selector (U+E0100–U+E01EF);
 - a tag character outside the flags of England, Scotland and Wales, or a regional indicator outside a recommended flag;
-- any other invisible or formatting character;
+- any other invisible or formatting character, among them the Arabic number signs and the other prepended concatenation marks before a number (U+0600–U+0605, U+06DD, U+070F, U+0890, U+0891, U+08E2, U+110BD and U+110CD), whose sign over the number a phone's display drops;
 - a character that draws a blank though it is not a space (U+2800, U+303F, U+1D159, U+13441, U+13442, U+1DA7F, U+1DA80, U+16FE4);
 - a combining mark with nothing to mark, or more than six on one character;
 - an overlay or enclosing mark (canonical combining class 1, such as the strokes U+0334–U+0338, and general category Me, such as U+20DD–U+20E0), which can strike out an amount the signature still commits to. U+20E3 at the end of a keycap emoji Unicode recommends is allowed.
@@ -750,6 +831,7 @@ Real text uses some of what is refused. The relying party normalizes or strips i
 
 - an emoji selector after an emoji that already shows as one (a star or check mark followed by U+FE0F), and a keycap without its U+FE0F;
 - soft hyphens, and the zero-width space Thai, Khmer and Shan put between words;
+- the Arabic number signs and the end of ayah before a number;
 - a zero-width non-joiner where it breaks no join (Persian after alef, Sorani at a word's end);
 - right-to-left marks and isolates around numbers and names;
 - ideographic variation selectors in Japanese names;
@@ -767,7 +849,7 @@ The check is partial. It lets through:
 - emoji sequences newer than a phone's fonts, which it shows as their parts;
 - look-alike letters from other scripts.
 
-Text that mixes right-to-left and left-to-right writing can display in another order than its bytes even without any of these characters, and nothing refuses that.
+The phones draw the text from left to right in the order sent, whatever its letters, so a name in Hebrew or Arabic letters, or a single right-to-left sign in a name, cannot move the amounts and account numbers around it. Whole sentences in Hebrew or Arabic are not supported: their words and numbers follow each other from left to right, the wrong order for their reader.
 
 ---
 
@@ -775,13 +857,13 @@ Text that mixes right-to-left and left-to-right writing can display in another o
 
 Streams a challenge's frames until the challenge ends.
 
-```python
+```python signature
 def await_challenge(
     self, challenge_id: str, *, timeout: float | None = None
 ) -> Generator[ChallengeResult, None, None]: ...
 ```
 
-**Returns** a generator of [`ChallengeResult`](#challengeresult) frames; an async generator on `AsyncClient`. The first frame is the challenge's state when the stream opens: `PENDING`, `DELIVERED`, or already its outcome. The last frame is the first one whose status ends the challenge (`status.is_terminal`): `APPROVED`, `DENIED`, `REJECTED`, `EXPIRED`, `SUPERSEDED` or `DISMISSED`. The server then ends the stream, and the iteration ends.
+**Returns** a generator of [`ChallengeResult`](#challengeresult) frames; an async generator on `AsyncClient`. The first frame is the challenge's state when the stream opens: `PENDING`, `DELIVERED`, or already its outcome. The last frame is the first one whose status ends the wait (`status.is_terminal`): `APPROVED`, `DENIED`, `REJECTED`, `EXPIRED` or `DISMISSED`, which end the challenge, or `SUPERSEDED`, which ends this wait while the challenge stays open. The server then ends the stream, and the iteration ends.
 
 ```python
 import contextlib
@@ -800,13 +882,14 @@ with contextlib.closing(client.await_challenge(challenge.challenge_id, timeout=7
 
 **Behavior**
 
-- A bound on the wait is advisable; see [Deadlines and cancellation](#deadlines-and-cancellation). The server holds the stream until the challenge expires plus 5 seconds, then sends `EXPIRED`, so the challenge's lifetime plus a margin is enough: 70 seconds for the default 60.
+- A `ChallengeResult` names neither its challenge nor its user, and a wait on an approved challenge answers `Approved` again. The challenge ID is therefore kept on the relying party's server, bound to the user and the session that issued the challenge; it is never taken from the browser, and one `Approved` is accepted per challenge.
+- A bound on the wait is required; see [Deadlines and cancellation](#deadlines-and-cancellation). The server holds the stream until the challenge expires plus 5 seconds, then sends `EXPIRED`, but only while the connection works: a connection the network drops without a word is not noticed, and an unbounded wait then lasts for ever. The challenge's lifetime plus a margin is enough: 70 seconds for a lifetime of 60.
 - The wait may start before or after the user answers. An answer given before the stream opened arrives as its first frame.
-- A delivery to the phone after the stream opened is not reported: a stream that opened on `PENDING` goes from it to the outcome. A new stream opens on `DELIVERED`.
+- After the first frame, a frame is sent when the challenge reaches a terminal status. A delivery to the phone after the stream opened may or may not be reported by a `DELIVERED` frame. A new stream opens on `DELIVERED`.
 - A second wait on the same challenge, served by the same server, ends the first with `SUPERSEDED`.
 - If the user is deleted during the wait, the wait ends `EXPIRED` when the challenge expires, up to 5 seconds later.
 - A challenge ID in lowercase is not refused here, as `issue_auth_challenge` refuses it: it names no challenge, and the wait raises `CHALLENGE_NOT_FOUND`.
-- `signature` is the phone's signature over the challenge. The server checked it before declaring `APPROVED`. No call returns the phone's key, so the signature cannot be checked by the relying party; it is kept as a record.
+- `signature` is the phone's signature over the challenge. The server checked it before declaring `APPROVED`. No call returns the phone's key, so the signature cannot be checked by the relying party; it is kept as a record. For a challenge of the offline ceremony it is the 64-byte ECDSA P-256 signature, `r` then `s`, of an answer symbol, and it is empty for an approval by code and on `REJECTED`.
 
 ---
 
@@ -814,7 +897,7 @@ with contextlib.closing(client.await_challenge(challenge.challenge_id, timeout=7
 
 Lists a user's open challenges: those pending or delivered, not yet ended.
 
-```python
+```python signature
 def list_active_challenges(
     self, opaque_id: str, *, timeout: float | None = 30.0
 ) -> list[ActiveChallenge]: ...
@@ -834,6 +917,60 @@ def list_active_challenges(
 
 ---
 
+#### submit_offline_answer
+
+Submits the answer to a challenge of the offline ceremony: the code the user typed, or the text of the answer symbol the terminal read.
+
+```python signature
+def submit_offline_answer(
+    self,
+    challenge_id: str,
+    device_id: str,
+    *,
+    code: str | None = None,
+    answer_text: str | None = None,
+    timeout: float | None = 30.0,
+) -> ChallengeStatus: ...
+```
+
+**Parameters**
+
+- `challenge_id: str` — the challenge, as `Challenge.challenge_id` named it.
+- `device_id: str` — the device whose request symbol the terminal showed, as `OfflineTarget.device_id` named it.
+- `code: str | None = None` — the code the user typed: 8 ASCII digits, leading zeros kept, without the space the phone shows between its two halves.
+- `answer_text: str | None = None` — the text the terminal's reader returned for the phone's answer symbol: `YOA:` followed by 120 Base45 characters. Carriage returns and line feeds at its end, which a reader appends, are removed; nothing else is changed.
+
+Exactly one of `code` and `answer_text` is given. An empty one counts as not given, as `None` does: `code=""` with an answer text sends the answer text.
+
+**Returns** the challenge's status after the answer is evaluated: `ChallengeStatus.APPROVED`, `DENIED` or `REJECTED`. The decline reason, the verification failure and the strength are read on `await_challenge`.
+
+The form of the answer is checked before anything is sent, after `challenge_id` and `device_id`, whose `UnicodeEncodeError` comes first. A code that is not 8 ASCII digits, an answer text that does not begin `YOA:`, is not 124 characters, holds a character outside the Base45 alphabet or does not decode to 80 bytes, and a call that gives both `code` and `answer_text` (a line end alone is an answer text given), or neither, raise `MalformedOfflineAnswerError`, which is also a `ValueError` and is not a `StatusError`. The challenge is left as it was, and the answer may be entered again. A reader that types under another keyboard layout than the one it assumes changes letters of the prefix, and its text is refused here.
+
+**Errors**
+
+| Exception | Reason | When |
+|---|---|---|
+| `InvalidArgumentError` | `INVALID_ARGUMENT` | `challenge_id` is not a ULID. `field` is `challenge_id` |
+| `NotFoundError` | `CHALLENGE_NOT_FOUND` | The relying party has no challenge with that ID. `subject` is the ID sent |
+| `FailedPreconditionError` | `ANSWER_MODE_MISMATCH` | The challenge was not issued with `AnswerMode.OFFLINE`. `subject` is the ID sent |
+| `FailedPreconditionError` | `CHALLENGE_ALREADY_TERMINAL` | The challenge has ended, or is past its expiry, which marks it `EXPIRED`. `subject` is the ID sent. A submission that loses the challenge to another one at the same moment is answered so as well; the outcome is the first frame of `await_challenge` |
+| `FailedPreconditionError` | `USER_LOCKED` | The user was locked while the call was under way. `subject` is the user's opaque ID. A lock made before the call ends the challenge `EXPIRED` instead, and the call is refused `CHALLENGE_ALREADY_TERMINAL` |
+
+A refusal evaluates nothing and leaves the challenge as it was.
+
+**Behavior**
+
+- A challenge takes one evaluated answer, and that answer ends it. `APPROVED` is the right code, or an answer symbol that carries a verified approval; `DENIED` is an answer symbol that carries a verified decline. Anything else ends it `REJECTED`, with `VerificationFailure.WRONG_OFFLINE_ANSWER`: a wrong code, an answer symbol whose signature does not verify under the named device's key, or a `device_id` that is not a target of the challenge or is not active.
+- No count of wrong answers is kept. A wrong answer costs the challenge, and a further attempt needs a further challenge, which costs one of the user's tries as any challenge does. The answer to a wrong answer carries its status and nothing more.
+- An approval gives the user's challenge tries back in full. A decline, a wrong answer and an expiry do not.
+- `device_id` is read as a UUID in its 36-character form, with its four hyphens, whatever the case of its letters. Any other form, such as a UUID in braces, with a `urn:uuid:` prefix or without hyphens, and an empty `device_id`, ends the challenge `REJECTED` as a wrong answer.
+- On `await_challenge`, an approval by code carries no signature; an approval or a decline by answer symbol carries the symbol's 64-byte ECDSA P-256 signature, `r` then `s`; `REJECTED` carries no expression and no signature. `auth_strength` is `BIOMETRIC` on `APPROVED` and `DENIED`. No location is reported.
+- After a call that ends without an answer, as on a timeout or a transport error, the server may have recorded the answer. The challenge's state is read with `await_challenge` before the answer is sent again: a challenge that has ended holds the outcome, and an answer sent to it again is refused with `CHALLENGE_ALREADY_TERMINAL`, which does not tell how it ended; a challenge still `PENDING` did not receive it.
+- Answers to one challenge are sent one at a time: a further answer is sent only after the call that carried the earlier one has ended and the challenge's state has been read with `await_challenge`.
+- A server that does not offer offline approval answers with the gRPC code `UNIMPLEMENTED`, which raises `UnimplementedError`.
+
+---
+
 ### TOTP
 
 Every user has a TOTP secret from the moment the user is created, and the user's enrolled phones receive it. Codes are 6 digits, a new one every 30 seconds, SHA-1. The secret can also be given to a standard authenticator app.
@@ -842,7 +979,7 @@ Every user has a TOTP secret from the moment the user is created, and the user's
 
 Returns the user's TOTP secret, or replaces it with a new one.
 
-```python
+```python signature
 def issue_user_totp_enrollment(
     self, opaque_id: str, *, reuse_existing: bool, timeout: float | None = 30.0
 ) -> TOTPEnrollment: ...
@@ -875,7 +1012,7 @@ def issue_user_totp_enrollment(
 
 Checks a TOTP code the user typed.
 
-```python
+```python signature
 def verify_user_totp(self, opaque_id: str, code: str, *, timeout: float | None = 30.0) -> bool: ...
 ```
 
@@ -913,7 +1050,7 @@ A user has one live invite at a time. Issuing an invite, of either kind, revokes
 
 Issues an invite that the user scans with the Ydentifi app to enroll a phone.
 
-```python
+```python signature
 def issue_enrollment_invite(
     self, req: IssueEnrollmentInviteRequest, *, timeout: float | None = 30.0
 ) -> EnrollmentInvite: ...
@@ -948,7 +1085,7 @@ def issue_enrollment_invite(
 
 Revokes all of a user's active devices and issues an invite to enroll a new phone, as when the user has lost the phone.
 
-```python
+```python signature
 def issue_recovery_invite(
     self, req: IssueRecoveryInviteRequest, *, timeout: float | None = 30.0
 ) -> RecoveryInvite: ...
@@ -963,7 +1100,7 @@ def issue_recovery_invite(
 | Exception | Reason | When |
 |---|---|---|
 | `NotFoundError` | `USER_NOT_FOUND` | No user of the relying party has that opaque ID. `subject` is the opaque ID sent |
-| `FailedPreconditionError` | `USER_LOCKED` | The user is locked |
+| `FailedPreconditionError` | `USER_LOCKED` | The user is locked. The refusal spends a try |
 | `InvalidArgumentError` | `INVALID_ARGUMENT` | `ttl_seconds` or `context` is out of bounds |
 | `ResourceExhaustedError` | `RATE_LIMIT_EXCEEDED` | The user's recovery tries are spent; see [Limits](#limits) |
 
@@ -978,14 +1115,14 @@ def issue_recovery_invite(
 
 ## Types
 
-Every type is a frozen dataclass. Times are timezone-aware `datetime`s in UTC.
+Every type is a frozen dataclass with slots, and `vars()` raises `TypeError` for it. Times are timezone-aware `datetime`s in UTC.
 
-Every enum is an `IntEnum`. A value newer than this SDK arrives as a member named `UNKNOWN_<n>` that equals its number, instead of raising.
+Every enum is an `IntEnum`. A value this SDK does not name arrives as a member named `UNKNOWN_<n>` that equals its number, instead of raising. Every 32-bit signed integer is a value; any other number raises `ValueError`, as the protocol's enums carry no other.
 
 ### User
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class User:
     opaque_id: str
     status: UserStatus
@@ -999,7 +1136,7 @@ class User:
 
 ### UserStatus
 
-```python
+```python declaration
 class UserStatus(IntEnum):
     UNSPECIFIED = 0
     ACTIVE = 1
@@ -1008,22 +1145,22 @@ class UserStatus(IntEnum):
 
 ### Device
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class Device:
     device_id: str  # one enrollment of one phone: for revoke, ban and unban
-    permanent_id: str  # the phone itself, across enrollments: for unban_device after delete_user
+    permanent_id: str  # the phone, per user, across enrollments: for unban_device after delete_user
     platform: DevicePlatform
     status: DeviceStatus
     created_at: datetime
     last_authenticated_at: datetime | None = None  # a UTC day, at midnight; None until the first
-    name: str = ""
+    name: str = ""  # unchecked; shown as untrusted text
     model: str = ""  # what the phone said it is, such as "iPhone17,4"; unchecked
 ```
 
 ### DevicePlatform
 
-```python
+```python declaration
 class DevicePlatform(IntEnum):
     UNSPECIFIED = 0
     IOS = 1
@@ -1032,7 +1169,7 @@ class DevicePlatform(IntEnum):
 
 ### DeviceStatus
 
-```python
+```python declaration
 class DeviceStatus(IntEnum):
     UNSPECIFIED = 0
     ACTIVE = 1
@@ -1042,28 +1179,49 @@ class DeviceStatus(IntEnum):
 
 ### Challenge
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class Challenge:
     challenge_id: str
-    qr_encoded: str  # rendered as a QR code, exactly as given
     expires_at: datetime
+    answer_mode: AnswerMode = AnswerMode.UNSPECIFIED
+    offline_targets: tuple[OfflineTarget, ...] = ()  # empty unless answer_mode is OFFLINE
+```
+
+### AnswerMode
+
+```python declaration
+class AnswerMode(IntEnum):
+    UNSPECIFIED = 0  # the online ceremony
+    OFFLINE = 1  # the offline ceremony
+```
+
+### OfflineTarget
+
+```python declaration
+@dataclass(frozen=True, slots=True)
+class OfflineTarget:
+    device_id: str  # passed to submit_offline_answer when this symbol is shown
+    name: str  # unchecked; shown as untrusted text
+    model: str  # as the device declared it; not verified
+    platform: DevicePlatform
+    qr_encoded: str  # "YOC:" and Base45 characters, drawn unchanged as one QR code
 ```
 
 ### ChallengeResult
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class ChallengeResult:
     status: ChallengeStatus  # what happened
     expression: ChallengeExpression = ChallengeExpression.UNSPECIFIED  # what the user said
-    signature: bytes = b""  # set on APPROVED, DENIED and REJECTED
+    signature: bytes = b""  # the phone's signature; see await_challenge
     decline_reason: DeclineReason = DeclineReason.UNSPECIFIED  # set only on DENIED
     verification_failure: VerificationFailure = (
         VerificationFailure.UNSPECIFIED
     )  # set only on REJECTED
     location_result: LocationResult | None = None  # set only when the phone reported a location
-    emitted_at: datetime | None = None
+    emitted_at: datetime | None = None  # when the server sent the frame; set on every frame
     auth_strength: AuthStrength = (
         AuthStrength.UNSPECIFIED
     )  # the unlock used; meets min_strength only on APPROVED
@@ -1073,7 +1231,7 @@ class ChallengeResult:
 
 ### ChallengeStatus
 
-```python
+```python declaration
 class ChallengeStatus(IntEnum):
     UNSPECIFIED = 0
     PENDING = 1
@@ -1081,16 +1239,16 @@ class ChallengeStatus(IntEnum):
     APPROVED = 3  # ends the challenge
     DENIED = 4  # ends it: the user refused
     EXPIRED = 5  # ends it
-    SUPERSEDED = 6  # ends it
+    SUPERSEDED = 6  # ends this wait; the challenge stays open
     DISMISSED = 7  # ends it
-    REJECTED = 8  # ends it: the user agreed, a check refused
+    REJECTED = 8  # ends it: a check refused the approval, or the offline answer was wrong
 ```
 
-`status.is_terminal` says whether a status ends the challenge.
+`status.is_terminal` says whether a status ends a wait: each status that ends the challenge, and `SUPERSEDED`.
 
 ### ChallengeExpression / DeclineReason / VerificationFailure
 
-```python
+```python declaration
 class ChallengeExpression(IntEnum):
     UNSPECIFIED = 0
     APPROVED = 1
@@ -1110,11 +1268,12 @@ class VerificationFailure(IntEnum):
     UNSPECIFIED = 0
     LOCATION_MISMATCH = 1
     WRONG_MATCH_CODE = 2
+    WRONG_OFFLINE_ANSWER = 3
 ```
 
 ### Telling a refusal from a failed check
 
-`status` is what happened. `expression` is what the user said. They are usually the same, and come apart in one case: the user approves and a check refuses the approval. That arrives as `REJECTED`, with expression `APPROVED`.
+`status` is what happened. `expression` is what the user said. They are usually the same, and come apart in one case: the user approves and a check refuses the approval. That arrives as `REJECTED`, with expression `APPROVED`. A wrong answer to a challenge of the offline ceremony arrives as `REJECTED` with `WRONG_OFFLINE_ANSWER` and no expression, since the server cannot tell what the user answered.
 
 ```python
 if result.status is ChallengeStatus.APPROVED:
@@ -1131,7 +1290,7 @@ Only `APPROVED` lets anyone in, so branching on `status` alone is safe. The othe
 
 ### AuthStrength
 
-```python
+```python declaration
 class AuthStrength(IntEnum):
     UNSPECIFIED = 0  # refused as a min_strength
     DEVICE_ACCESS = 1  # biometric or passcode
@@ -1140,8 +1299,8 @@ class AuthStrength(IntEnum):
 
 ### ActiveChallenge
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class ActiveChallenge:
     challenge_id: str
     status: ChallengeStatus  # PENDING or DELIVERED
@@ -1154,8 +1313,8 @@ class ActiveChallenge:
 
 ### LocationConstraint
 
-```python
-@dataclass(frozen=True, kw_only=True)
+```python declaration
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LocationConstraint:
     latitude: float  # -90 to 90
     longitude: float  # -180 to 180
@@ -1173,8 +1332,8 @@ class LocationEnforcement(IntEnum):
 
 ### LocationResult
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class LocationResult:
     bucket: LocationBucket
     accuracy: LocationAccuracy
@@ -1200,15 +1359,15 @@ The phone checks the constraint itself and reports only a bucket and an accuracy
 
 ### EnrollmentInvite / RecoveryInvite
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class EnrollmentInvite:
     invite_token: bytes  # left out of repr
     qr_payload: bytes  # shown as a QR code; left out of repr
     expires_at: datetime
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RecoveryInvite:
     invite_token: bytes  # left out of repr
     qr_payload: bytes  # left out of repr
@@ -1216,23 +1375,23 @@ class RecoveryInvite:
     revoked_device_count: int
 ```
 
-`invite_token` and `qr_payload` are secrets: whoever holds them can enroll a phone for the user. `repr()` and `str()` leave them out; the fields read as normal.
+`invite_token` and `qr_payload` are secrets: whoever holds them can enroll a phone for the user. `repr()` and `str()` leave them out; the fields read as normal. `dataclasses.asdict` and `dataclasses.astuple` give every field as it is, the secrets included, and so does a log handler that records a value through them.
 
 ### TOTPEnrollment
 
-```python
-@dataclass(frozen=True)
+```python declaration
+@dataclass(frozen=True, slots=True)
 class TOTPEnrollment:
     qr_code_png_base64: str  # the otpauth:// URL as a QR code, a base64 PNG
     totp_url: str  # otpauth://totp/...
     secret_base32: str  # for manual entry
 ```
 
-All three fields carry the TOTP secret, so they are kept out of logs and are not stored in plain text. `repr()` and `str()` leave all three out; the fields read as normal.
+All three fields carry the TOTP secret, so they are kept out of logs and are not stored in plain text. `repr()` and `str()` leave all three out; the fields read as normal. `dataclasses.asdict` and `dataclasses.astuple` give every field as it is, the secret included, and so does a log handler that records a value through them.
 
 ### StatusError
 
-```python
+```python declaration
 class StatusError(YdentifiError):
     code: grpc.StatusCode
     reason: ErrorReason
@@ -1243,14 +1402,14 @@ class StatusError(YdentifiError):
     auto_expires_at: datetime | None
 ```
 
-See [StatusError](#statuserror) under Error handling. `ydentifi.ErrorReason` is an `IntEnum` with a member for every reason the server sends; a reason newer than this SDK is `UNKNOWN_<n>`. Its names are the ones every Ydentifi SDK prints.
+See [StatusError](#statuserror) under Error handling. `ydentifi.ErrorReason` is an `IntEnum` with a member for every reason the server sends; a reason this SDK does not name is `UNKNOWN_<n>`. Its names are the ones every Ydentifi SDK prints.
 
 ---
 
 ## Version
 
 ```python
-ydentifi.__version__  # "0.1.6"
+ydentifi.__version__  # "0.2.0"
 ```
 
 Versions are 0.x: a minor version may change the API.

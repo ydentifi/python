@@ -1,50 +1,33 @@
 {
   "artefact": "ydentifi",
-  "version": "v0.1.6",
-  "digest": "sha256:d977e2e7b7abc1b56808f27a3772f1ab899a5d742c2bacf89191f726bacf6345",
-  "commit": "e70261c7559fa7a171fc0ca2c7749d90681692a5",
-  "checked_at_ms": 1795560452726,
-  "advisories_at_ms": 1795560452726,
-  "covered_by": "The signed tag `v0.1.6`",
+  "version": "v0.2.0",
+  "digest": "sha256:5e11308486499721fa9b1b51268024d051a0abd8192a6b807511e920199e695d",
+  "checked_at_ms": 1797423703745,
+  "advisories_at_ms": 1797423703745,
+  "covered_by": "The signed tag `v0.2.0`",
   "checks": [
     {
-      "name": "Known vulnerabilities in dependencies",
-      "tool": "osv-scanner",
+      "name": "Vulnerabilities in the dependencies",
+      "tool": "OSV-Scanner v2.6.0",
       "status": "clean",
-      "result": "None"
+      "result": "No issues found in 7 packages"
     },
     {
-      "name": "Licences of dependencies",
+      "name": "Licences of the dependencies",
       "status": "clean",
-      "result": "All 8 allowed"
+      "result": "7 packages: Apache-2.0 (2), BSD-3-Clause (2), Apache-2.0 OR BSD-3-Clause (1), MIT-0 (1), PSF-2.0 (1)"
     },
     {
       "name": "Secrets in the published files",
-      "tool": "betterleaks",
+      "tool": "betterleaks v1.9.0",
       "status": "clean",
-      "result": "None"
+      "result": "No leaks found"
     },
     {
       "name": "Static analysis",
-      "tool": "ruff security rules",
+      "tool": "Ruff 0.17.6",
       "status": "clean",
-      "result": "No findings"
-    },
-    {
-      "name": "Internal references in the published files",
-      "status": "clean",
-      "result": "None"
-    },
-    {
-      "name": "The SDK's tests on the published files",
-      "status": "clean",
-      "result": "Pass"
-    },
-    {
-      "name": "Tests against a live server",
-      "tool": "cross-language parity",
-      "status": "clean",
-      "result": "All scenarios pass"
+      "result": "All checks passed"
     }
   ]
 }

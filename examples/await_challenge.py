@@ -14,16 +14,6 @@ import contextlib
 import ydentifi
 from _common import args, make_client
 
-# The statuses that end a challenge; ChallengeStatus.is_terminal says the same.
-_ENDED = {
-    ydentifi.ChallengeStatus.APPROVED,
-    ydentifi.ChallengeStatus.DENIED,
-    ydentifi.ChallengeStatus.REJECTED,
-    ydentifi.ChallengeStatus.EXPIRED,
-    ydentifi.ChallengeStatus.SUPERSEDED,
-    ydentifi.ChallengeStatus.DISMISSED,
-}
-
 
 def main() -> None:
     (opaque_id,) = args("opaque_id")
@@ -39,7 +29,7 @@ def main() -> None:
         with contextlib.closing(
             client.await_challenge(challenge.challenge_id, timeout=90)
         ) as frames:
-            result = next(f for f in frames if f.status in _ENDED)
+            result = next(f for f in frames if f.status.is_terminal)
         if result.status == ydentifi.ChallengeStatus.APPROVED:
             print("approved - proceed with the transfer")
         elif result.status == ydentifi.ChallengeStatus.DENIED:

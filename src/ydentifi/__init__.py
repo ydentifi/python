@@ -22,6 +22,7 @@ from __future__ import annotations
 from ydentifi._async_client import AsyncClient
 from ydentifi._client import Client
 from ydentifi._enums import (
+    AnswerMode,
     AuthStrength,
     ChallengeExpression,
     ChallengeStatus,
@@ -46,6 +47,7 @@ from ydentifi._errors import (
     FailedPreconditionError,
     InternalError,
     InvalidArgumentError,
+    MalformedOfflineAnswerError,
     MalformedResponseError,
     NotFoundError,
     PermissionDeniedError,
@@ -54,6 +56,7 @@ from ydentifi._errors import (
     TOTPLockedError,
     UnauthenticatedError,
     UnavailableError,
+    UnimplementedError,
     YdentifiError,
 )
 from ydentifi._types import (
@@ -67,6 +70,7 @@ from ydentifi._types import (
     IssueRecoveryInviteRequest,
     LocationConstraint,
     LocationResult,
+    OfflineTarget,
     RecoveryInvite,
     TOTPEnrollment,
     User,
@@ -77,6 +81,7 @@ __all__ = [
     "AbortedError",
     "ActiveChallenge",
     "AlreadyExistsError",
+    "AnswerMode",
     "AsyncClient",
     "AuthStrength",
     "CancelledError",
@@ -106,8 +111,10 @@ __all__ = [
     "LocationConstraint",
     "LocationEnforcement",
     "LocationResult",
+    "MalformedOfflineAnswerError",
     "MalformedResponseError",
     "NotFoundError",
+    "OfflineTarget",
     "PermissionDeniedError",
     "RecoveryInvite",
     "ResourceExhaustedError",
@@ -116,6 +123,7 @@ __all__ = [
     "TOTPLockedError",
     "UnauthenticatedError",
     "UnavailableError",
+    "UnimplementedError",
     "User",
     "UserStatus",
     "VerificationFailure",

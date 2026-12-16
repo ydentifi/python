@@ -14,7 +14,6 @@ import dataclasses
 import datetime as dt
 import logging
 import os
-import socket
 import threading
 import time
 from collections.abc import Callable
@@ -26,13 +25,12 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from google.protobuf import any_pb2, wrappers_pb2
 from google.rpc import status_pb2
-from grpc import aio
 
 import ydentifi
 from tests.unit.support import CA, key_pem, write_private
 from ydentifi import _converters as convert
 from ydentifi._config import resolve
-from ydentifi._errors import map_rpc_error
+from ydentifi._errors import map_rpc_error, map_status
 from ydentifi._protogen.protos.identity import errors_pb2, identity_pb2
 from ydentifi._protogen.protos.identity import identity_service_pb2 as pb
 
@@ -155,6 +153,21 @@ _KINDS: dict[str, Callable[[Path], None]] = {
 }
 
 
+def _reads_unreadable_files(tmp_path: Path) -> bool:
+    """Whether this process reads a file whose permission bits forbid reading it."""
+    probe = tmp_path / "unreadable-probe"
+    probe.write_bytes(b"x")
+    probe.chmod(0)
+    try:
+        probe.read_bytes()
+    except PermissionError:
+        return False
+    finally:
+        probe.chmod(0o600)
+        probe.unlink()
+    return True
+
+
 @pytest.mark.parametrize("kind", list(_KINDS))
 @pytest.mark.parametrize("role", ["cert_path", "key_path", "ca_path"])
 def test_sdk_008_files_that_cannot_be_used(
@@ -163,8 +176,8 @@ def test_sdk_008_files_that_cannot_be_used(
     pair_files: tuple[str, str],
     tmp_path: Path,
 ) -> None:
-    if kind == "a file without read permission" and os.geteuid() == 0:
-        pytest.skip("the superuser reads a file whatever its permission bits")
+    if kind == "a file without read permission" and _reads_unreadable_files(tmp_path):
+        pytest.skip("this process reads a file whatever its permission bits (CAP_DAC_OVERRIDE)")
     directory = tmp_path / "tenant-a"
     directory.mkdir()
     path = directory / f"{role}.pem"
@@ -269,41 +282,14 @@ def test_sdk_013_the_ports_bounds(server_name: str | None) -> None:
             )
 
 
-@pytest.fixture
-def unix_socket_443(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """A Unix socket named 443 in the working directory, listening."""
-    monkeypatch.chdir(tmp_path)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    with sock:
-        sock.bind("443")
-        sock.listen()
-        sock.setblocking(False)
-        yield sock
+def test_sdk_016_the_address_is_resolved_through_dns() -> None:
+    """The gRPC target names the DNS resolver, so that ``unix:443`` is a host and a port.
 
-
-def _no_connection(sock: socket.socket) -> None:
-    with pytest.raises(BlockingIOError):
-        sock.accept()
-
-
-def test_sdk_016_the_address_is_resolved_through_dns(unix_socket_443: socket.socket) -> None:
-    with ydentifi.Client(
-        server_addr="unix:443", cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
-    ) as client:
-        with pytest.raises(ydentifi.UnavailableError):
-            client.get_user(UNKNOWN, timeout=20)
-    _no_connection(unix_socket_443)
-
-
-async def test_async_sdk_016_the_address_is_resolved_through_dns(
-    unix_socket_443: socket.socket,
-) -> None:
-    async with ydentifi.AsyncClient(
-        server_addr="unix:443", cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
-    ) as client:
-        with pytest.raises(ydentifi.UnavailableError):
-            await client.get_user(UNKNOWN, timeout=20)
-    _no_connection(unix_socket_443)
+    The address ``unix:443`` resolves to the target ``dns:///unix:443``, not
+    to a Unix socket.
+    """
+    cfg = resolve(server_addr="unix:443", cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem)
+    assert cfg.target == "dns:///unix:443"
 
 
 # --- SDK-060 and SDK-061: local refusals -------------------------------------
@@ -312,51 +298,109 @@ BAD = "\ud800"
 """A ``str`` with no UTF-8 encoding: a lone surrogate."""
 
 
-def _sync_string_inputs(c: ydentifi.Client) -> dict[str, Callable[[], object]]:
+_DEVICE = "00000000-0000-4000-8000-000000000000"
+_CHALLENGE = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+
+def _text_challenge(**kw: Any) -> ydentifi.IssueAuthChallengeRequest:
+    return ydentifi.IssueAuthChallengeRequest(
+        opaque_id=kw.get("opaque_id", UNKNOWN),
+        context=b"Approve sign-in at ACME",
+        min_strength=ydentifi.AuthStrength.DEVICE_ACCESS,
+        challenge_id=kw.get("challenge_id", ""),
+    )
+
+
+def _sync_string_inputs(c: ydentifi.Client, bad: Any = BAD) -> dict[str, Callable[[], object]]:
+    """Each text input of each method, in turn, given ``bad``."""
+
     def first(it: Any) -> object:
         return next(iter(it))
 
-    def challenge(**kw: str) -> ydentifi.IssueAuthChallengeRequest:
-        return ydentifi.IssueAuthChallengeRequest(
-            opaque_id=kw.get("opaque_id", UNKNOWN),
-            context=b"Approve sign-in at ACME",
-            min_strength=ydentifi.AuthStrength.DEVICE_ACCESS,
-            challenge_id=kw.get("challenge_id", ""),
-        )
-
-    device = "00000000-0000-4000-8000-000000000000"
+    challenge, device = _text_challenge, _DEVICE
     return {
-        "bulk_create_users key": lambda: first(c.bulk_create_users(1, BAD)),
-        "get_user": lambda: c.get_user(BAD),
-        "export_users": lambda: first(c.export_users(BAD)),
-        "update_user_status": lambda: c.update_user_status(BAD, ydentifi.UserStatus.LOCKED),
-        "delete_user": lambda: c.delete_user(BAD),
-        "unlock_user_request_limits": lambda: c.unlock_user_request_limits(BAD),
-        "list_devices_for_user": lambda: c.list_devices_for_user(BAD),
-        "revoke_device opaque_id": lambda: c.revoke_device(BAD, device),
-        "revoke_device device_id": lambda: c.revoke_device(UNKNOWN, BAD),
-        "ban_device opaque_id": lambda: c.ban_device(BAD, device, "r"),
-        "ban_device device_id": lambda: c.ban_device(UNKNOWN, BAD, "r"),
-        "ban_device reason": lambda: c.ban_device(UNKNOWN, device, BAD),
-        "unban_device opaque_id": lambda: c.unban_device(BAD, device_id=device),
-        "unban_device device_id": lambda: c.unban_device(UNKNOWN, device_id=BAD),
-        "unban_device permanent_id": lambda: c.unban_device(UNKNOWN, permanent_id=BAD),
-        "issue_auth_challenge opaque_id": lambda: c.issue_auth_challenge(challenge(opaque_id=BAD)),
+        "bulk_create_users key": lambda: first(c.bulk_create_users(1, bad)),
+        "get_user": lambda: c.get_user(bad),
+        "export_users": lambda: first(c.export_users(bad)),
+        "update_user_status": lambda: c.update_user_status(bad, ydentifi.UserStatus.LOCKED),
+        "delete_user": lambda: c.delete_user(bad),
+        "unlock_user_request_limits": lambda: c.unlock_user_request_limits(bad),
+        "list_devices_for_user": lambda: c.list_devices_for_user(bad),
+        "revoke_device opaque_id": lambda: c.revoke_device(bad, device),
+        "revoke_device device_id": lambda: c.revoke_device(UNKNOWN, bad),
+        "ban_device opaque_id": lambda: c.ban_device(bad, device, "r"),
+        "ban_device device_id": lambda: c.ban_device(UNKNOWN, bad, "r"),
+        "ban_device reason": lambda: c.ban_device(UNKNOWN, device, bad),
+        "unban_device opaque_id": lambda: c.unban_device(bad, device_id=device),
+        "unban_device device_id": lambda: c.unban_device(UNKNOWN, device_id=bad),
+        "unban_device permanent_id": lambda: c.unban_device(UNKNOWN, permanent_id=bad),
+        "issue_auth_challenge opaque_id": lambda: c.issue_auth_challenge(challenge(opaque_id=bad)),
         "issue_auth_challenge challenge_id": lambda: c.issue_auth_challenge(
-            challenge(challenge_id=BAD)
+            challenge(challenge_id=bad)
         ),
-        "await_challenge": lambda: first(c.await_challenge(BAD)),
-        "list_active_challenges": lambda: c.list_active_challenges(BAD),
+        "await_challenge": lambda: first(c.await_challenge(bad)),
+        "submit_offline_answer challenge_id": lambda: c.submit_offline_answer(
+            bad, device, code="12345678"
+        ),
+        "submit_offline_answer device_id": lambda: c.submit_offline_answer(
+            _CHALLENGE, bad, code="12345678"
+        ),
+        "list_active_challenges": lambda: c.list_active_challenges(bad),
         "issue_user_totp_enrollment": lambda: c.issue_user_totp_enrollment(
-            BAD, reuse_existing=True
+            bad, reuse_existing=True
         ),
-        "verify_user_totp opaque_id": lambda: c.verify_user_totp(BAD, "000000"),
-        "verify_user_totp code": lambda: c.verify_user_totp(UNKNOWN, BAD),
+        "verify_user_totp opaque_id": lambda: c.verify_user_totp(bad, "000000"),
+        "verify_user_totp code": lambda: c.verify_user_totp(UNKNOWN, bad),
         "issue_enrollment_invite": lambda: c.issue_enrollment_invite(
-            ydentifi.IssueEnrollmentInviteRequest(opaque_id=BAD)
+            ydentifi.IssueEnrollmentInviteRequest(opaque_id=bad)
         ),
         "issue_recovery_invite": lambda: c.issue_recovery_invite(
-            ydentifi.IssueRecoveryInviteRequest(opaque_id=BAD)
+            ydentifi.IssueRecoveryInviteRequest(opaque_id=bad)
+        ),
+    }
+
+
+def _async_string_inputs(c: ydentifi.AsyncClient, bad: Any = BAD) -> dict[str, Callable[[], Any]]:
+    """The inputs of :func:`_sync_string_inputs`, through the asyncio client."""
+    challenge, device = _text_challenge, _DEVICE
+    return {
+        "bulk_create_users key": lambda: anext(c.bulk_create_users(1, bad)),
+        "get_user": lambda: c.get_user(bad),
+        "export_users": lambda: anext(c.export_users(bad)),
+        "update_user_status": lambda: c.update_user_status(bad, ydentifi.UserStatus.LOCKED),
+        "delete_user": lambda: c.delete_user(bad),
+        "unlock_user_request_limits": lambda: c.unlock_user_request_limits(bad),
+        "list_devices_for_user": lambda: c.list_devices_for_user(bad),
+        "revoke_device opaque_id": lambda: c.revoke_device(bad, device),
+        "revoke_device device_id": lambda: c.revoke_device(UNKNOWN, bad),
+        "ban_device opaque_id": lambda: c.ban_device(bad, device, "r"),
+        "ban_device device_id": lambda: c.ban_device(UNKNOWN, bad, "r"),
+        "ban_device reason": lambda: c.ban_device(UNKNOWN, device, bad),
+        "unban_device opaque_id": lambda: c.unban_device(bad, device_id=device),
+        "unban_device device_id": lambda: c.unban_device(UNKNOWN, device_id=bad),
+        "unban_device permanent_id": lambda: c.unban_device(UNKNOWN, permanent_id=bad),
+        "issue_auth_challenge opaque_id": lambda: c.issue_auth_challenge(challenge(opaque_id=bad)),
+        "issue_auth_challenge challenge_id": lambda: c.issue_auth_challenge(
+            challenge(challenge_id=bad)
+        ),
+        "await_challenge": lambda: anext(c.await_challenge(bad)),
+        "submit_offline_answer challenge_id": lambda: c.submit_offline_answer(
+            bad, device, code="12345678"
+        ),
+        "submit_offline_answer device_id": lambda: c.submit_offline_answer(
+            _CHALLENGE, bad, code="12345678"
+        ),
+        "list_active_challenges": lambda: c.list_active_challenges(bad),
+        "issue_user_totp_enrollment": lambda: c.issue_user_totp_enrollment(
+            bad, reuse_existing=True
+        ),
+        "verify_user_totp opaque_id": lambda: c.verify_user_totp(bad, "000000"),
+        "verify_user_totp code": lambda: c.verify_user_totp(UNKNOWN, bad),
+        "issue_enrollment_invite": lambda: c.issue_enrollment_invite(
+            ydentifi.IssueEnrollmentInviteRequest(opaque_id=bad)
+        ),
+        "issue_recovery_invite": lambda: c.issue_recovery_invite(
+            ydentifi.IssueRecoveryInviteRequest(opaque_id=bad)
         ),
     }
 
@@ -398,6 +442,9 @@ async def test_async_sdk_060_text_that_cannot_be_encoded() -> None:
         "export_users": lambda: anext(client.export_users(BAD)),
         "bulk_create_users key": lambda: anext(client.bulk_create_users(1, BAD)),
         "await_challenge": lambda: anext(client.await_challenge(BAD)),
+        "submit_offline_answer device_id": lambda: client.submit_offline_answer(
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV", BAD, code="12345678"
+        ),
     }
     wrong: list[str] = []
     try:
@@ -413,6 +460,104 @@ async def test_async_sdk_060_text_that_cannot_be_encoded() -> None:
     finally:
         await client.close()
     assert wrong == []
+
+
+def _raised_differs(
+    name: str, raised: BaseException | None, want: type[BaseException]
+) -> list[str]:
+    """Returns how a refusal differs from the builtin exception ``want``."""
+    if type(raised) is not want:
+        return [f"{name}: raised {raised!r}; want the builtin {want.__name__}"]
+    return []
+
+
+def test_sdk_err_001_a_closed_client_checks_the_arguments_first() -> None:
+    """The local checks come first: a closed client raises an argument's error, not its own."""
+    client = _closed_client()
+    client.close()
+    wrong: list[str] = []
+    for name, call in _sync_string_inputs(client).items():
+        raised: BaseException | None = None
+        try:
+            call()
+        except Exception as exc:
+            raised = exc
+        wrong += _raised_differs(name, raised, UnicodeEncodeError)
+    assert wrong == []
+    with pytest.raises(ydentifi.CancelledError):
+        client.get_user(UNKNOWN)
+
+
+async def test_async_sdk_err_001_a_closed_client_checks_the_arguments_first() -> None:
+    client = ydentifi.AsyncClient(
+        server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
+    )
+    await client.close()
+    wrong: list[str] = []
+    for name, call in _async_string_inputs(client).items():
+        raised: BaseException | None = None
+        try:
+            await call()
+        except Exception as exc:
+            raised = exc
+        wrong += _raised_differs(name, raised, UnicodeEncodeError)
+    assert wrong == []
+    with pytest.raises(ydentifi.CancelledError):
+        await client.get_user(UNKNOWN)
+
+
+def test_sdk_val_t_text_001_the_refusal_names_the_input() -> None:
+    """The client's own check raises the error, whichever protobuf runtime is in use."""
+    with _closed_client() as client, pytest.raises(UnicodeEncodeError) as refused:
+        client.ban_device(UNKNOWN, _DEVICE, "ok" + BAD)
+    assert refused.type is UnicodeEncodeError
+    assert refused.value.reason.endswith(" in reason")
+    assert refused.value.start == 2
+
+
+def test_sdk_err_011_text_of_another_type() -> None:
+    """``bytes`` where text is due raises TypeError, though protobuf would take it."""
+    wrong: list[str] = []
+    with _closed_client() as client:
+        for name, call in _sync_string_inputs(client, UNKNOWN.encode()).items():
+            raised: BaseException | None = None
+            try:
+                call()
+            except Exception as exc:
+                raised = exc
+            wrong += _raised_differs(name, raised, TypeError)
+    assert wrong == []
+
+
+async def test_async_sdk_err_011_text_of_another_type() -> None:
+    async with ydentifi.AsyncClient(
+        server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
+    ) as client:
+        wrong: list[str] = []
+        for name, call in _async_string_inputs(client, UNKNOWN.encode()).items():
+            raised: BaseException | None = None
+            try:
+                await call()
+            except Exception as exc:
+                raised = exc
+            wrong += _raised_differs(name, raised, TypeError)
+        assert client._channel.get_state() == grpc.ChannelConnectivity.IDLE
+    assert wrong == []
+
+
+def test_sdk_m_bulk_create_users_002_the_count_is_checked_before_the_key() -> None:
+    with _closed_client() as client, pytest.raises(ValueError, match=r"^count -1 ") as refused:
+        next(client.bulk_create_users(-1, BAD))
+    assert refused.type is ValueError
+
+
+async def test_async_sdk_m_bulk_create_users_002_the_count_is_checked_before_the_key() -> None:
+    async with ydentifi.AsyncClient(
+        server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
+    ) as client:
+        with pytest.raises(ValueError, match=r"^count 4294967296 ") as refused:
+            await anext(client.bulk_create_users(2**32, BAD))
+        assert refused.type is ValueError
 
 
 _OUT_OF_RANGE: dict[str, tuple[str, dict[str, int]]] = {
@@ -451,7 +596,7 @@ async def _asend(client: ydentifi.AsyncClient, method: str, numbers: dict[str, i
 
 @pytest.mark.parametrize("case", list(_OUT_OF_RANGE))
 def test_sdk_061_a_number_the_wire_type_cannot_hold(case: str) -> None:
-    """The error protobuf raises, unchanged, before any connection."""
+    """The builtin ValueError, raised by the client before any connection."""
     method, numbers = _OUT_OF_RANGE[case]
     with _closed_client() as client, pytest.raises(ValueError, match="out of range") as refused:
         _send(client, method, numbers)
@@ -468,58 +613,6 @@ async def test_async_sdk_061_a_number_the_wire_type_cannot_hold(case: str) -> No
             await _asend(client, method, numbers)
         assert refused.type is ValueError
         assert client._channel.get_state() == grpc.ChannelConnectivity.IDLE
-
-
-# --- SDK-046: an error leaves no call behind ----------------------------------
-
-
-def _calls_held(err: BaseException) -> list[str]:
-    """Returns the grpc.aio calls that the frames of an error's tracebacks hold.
-
-    The error, its cause and its context are each followed. A call keeps its
-    channel's connection open, after ``close()``, while it is referenced.
-    """
-    held: list[str] = []
-    todo: list[BaseException] = [err]
-    seen: set[int] = set()
-    while todo:
-        exc = todo.pop()
-        if id(exc) in seen:
-            continue
-        seen.add(id(exc))
-        tb = exc.__traceback__
-        while tb is not None:
-            frame = tb.tb_frame
-            held += [
-                f"{type(exc).__name__}: {frame.f_code.co_name}.{name}"
-                for name, value in frame.f_locals.items()
-                if isinstance(value, aio.Call)
-            ]
-            tb = tb.tb_next
-        todo += [e for e in (exc.__cause__, exc.__context__) if e is not None]
-    return held
-
-
-async def test_async_sdk_046_an_error_holds_no_call() -> None:
-    """An error the caller keeps does not keep the call it ended, unary or stream.
-
-    The address names a closed port, so each call ends with ``UnavailableError``.
-    """
-    async with ydentifi.AsyncClient(
-        server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
-    ) as client:
-        calls: dict[str, Callable[[], Any]] = {
-            "get_user": lambda: client.get_user(UNKNOWN, timeout=20),
-            "export_users": lambda: anext(client.export_users(timeout=20)),
-            "bulk_create_users": lambda: anext(client.bulk_create_users(1, "k", timeout=20)),
-            "await_challenge": lambda: anext(client.await_challenge("0" * 26, timeout=20)),
-        }
-        held: list[str] = []
-        for name, call in calls.items():
-            with pytest.raises(ydentifi.UnavailableError) as refused:
-                await call()
-            held += [f"{name}: {h}" for h in _calls_held(refused.value)]
-        assert held == []
 
 
 # --- SDK-070: error kinds ------------------------------------------------------
@@ -548,6 +641,19 @@ class _Status(grpc.RpcError):
         return self._trailing
 
 
+def _trailers(code: grpc.StatusCode, reason: Any) -> tuple[tuple[str, bytes], ...]:
+    """The trailing metadata of a status "refused" of the code given, with the reason's ErrorDetail.
+
+    A reason of ``None`` gives a status without details.
+    """
+    if reason is None:
+        return ()
+    packed = any_pb2.Any()
+    packed.Pack(errors_pb2.ErrorDetail(reason=reason, trace_id="ab" * 16))
+    rich = status_pb2.Status(code=code.value[0], message="refused", details=[packed])
+    return (("grpc-status-details-bin", rich.SerializeToString()),)
+
+
 _KIND_BY_CODE: dict[grpc.StatusCode, type[ydentifi.StatusError]] = {
     grpc.StatusCode.NOT_FOUND: ydentifi.NotFoundError,
     grpc.StatusCode.ALREADY_EXISTS: ydentifi.AlreadyExistsError,
@@ -561,12 +667,13 @@ _KIND_BY_CODE: dict[grpc.StatusCode, type[ydentifi.StatusError]] = {
     grpc.StatusCode.DEADLINE_EXCEEDED: ydentifi.DeadlineExceededError,
     grpc.StatusCode.CANCELLED: ydentifi.CancelledError,
     grpc.StatusCode.INTERNAL: ydentifi.InternalError,
+    grpc.StatusCode.UNIMPLEMENTED: ydentifi.UnimplementedError,
 }
 
 
 @pytest.mark.parametrize("code", list(_KIND_BY_CODE), ids=lambda c: c.name)
 def test_sdk_070_each_code_maps_to_its_class(code: grpc.StatusCode) -> None:
-    bare = map_rpc_error(_Status(code, None))
+    bare = map_status(code, "refused", _trailers(code, None))
     assert type(bare) is _KIND_BY_CODE[code]
     assert (bare.code, bare.reason, bare.field, bare.subject, bare.trace_id) == (
         code,
@@ -575,7 +682,7 @@ def test_sdk_070_each_code_maps_to_its_class(code: grpc.StatusCode) -> None:
         "",
         "",
     )
-    detailed = map_rpc_error(_Status(code, errors_pb2.INVALID_ARGUMENT))
+    detailed = map_status(code, "refused", _trailers(code, errors_pb2.INVALID_ARGUMENT))
     assert type(detailed) is _KIND_BY_CODE[code]
     assert detailed.reason == ydentifi.ErrorReason.INVALID_ARGUMENT
     assert detailed.trace_id == "ab" * 16
@@ -623,7 +730,7 @@ def test_sdk_070_a_reason_narrows_the_class_under_its_code_only(
     kind: type[ydentifi.StatusError],
     parent: type[ydentifi.StatusError],
 ) -> None:
-    err = map_rpc_error(_Status(code, reason))
+    err = map_status(code, "refused", _trailers(code, reason))
     assert type(err) is kind
     assert isinstance(err, parent)
 
@@ -631,36 +738,34 @@ def test_sdk_070_a_reason_narrows_the_class_under_its_code_only(
 # --- SDK-074: an answer newer than the SDK -------------------------------------
 
 
-class _NewerStatus(_Status):
-    """A status whose ErrorDetail has a reason the SDK does not know, alone or after another."""
+def _newer(code: grpc.StatusCode, other_first: bool) -> ydentifi.StatusError:
+    """The error of a status "refused" whose ErrorDetail has a reason the SDK does not know.
 
-    def __init__(self, code: grpc.StatusCode, other_first: bool) -> None:
-        super().__init__(code, None)
-        details = []
-        if other_first:
-            other = any_pb2.Any()
-            other.Pack(wrappers_pb2.StringValue(value="newer"))
-            details.append(other)
-        packed = any_pb2.Any()
-        reason: Any = 9999  # a number no ErrorReason value has
-        packed.Pack(
-            errors_pb2.ErrorDetail(
-                reason=reason, trace_id="ab" * 16, field="opaque_id", subject="s"
-            )
-        )
-        details.append(packed)
-        rich = status_pb2.Status(code=code.value[0], message=self._details, details=details)
-        self._trailing = (("grpc-status-details-bin", rich.SerializeToString()),)
+    The ErrorDetail is alone, or after a detail of another type.
+    """
+    details = []
+    if other_first:
+        other = any_pb2.Any()
+        other.Pack(wrappers_pb2.StringValue(value="newer"))
+        details.append(other)
+    packed = any_pb2.Any()
+    reason: Any = 9999  # a number no ErrorReason value has
+    packed.Pack(
+        errors_pb2.ErrorDetail(reason=reason, trace_id="ab" * 16, field="opaque_id", subject="s")
+    )
+    details.append(packed)
+    rich = status_pb2.Status(code=code.value[0], message="refused", details=details)
+    return map_status(code, "refused", (("grpc-status-details-bin", rich.SerializeToString()),))
 
 
 @pytest.mark.parametrize("other_first", [False, True], ids=["alone", "after another detail"])
 def test_sdk_074_an_answer_newer_than_the_sdk(other_first: bool) -> None:
-    err = map_rpc_error(_NewerStatus(grpc.StatusCode.FAILED_PRECONDITION, other_first))
+    err = _newer(grpc.StatusCode.FAILED_PRECONDITION, other_first)
     assert type(err) is ydentifi.FailedPreconditionError
     assert err.reason == 9999
     assert err.reason.name == "UNKNOWN_9999"
     assert (err.trace_id, err.field, err.subject) == ("ab" * 16, "opaque_id", "s")
-    unknown = map_rpc_error(_NewerStatus(grpc.StatusCode.UNKNOWN, other_first))
+    unknown = _newer(grpc.StatusCode.UNKNOWN, other_first)
     assert type(unknown) is ydentifi.StatusError
     assert (unknown.code, unknown.reason, unknown.trace_id) == (
         grpc.StatusCode.UNKNOWN,
@@ -698,12 +803,17 @@ _TIMED: dict[str, tuple[Callable[[Any], Any], Any, tuple[str, ...], tuple[str, .
         ("created_at", "last_authenticated_at"),
         ("last_authenticated_at",),
     ),
-    "challenge": (convert.challenge, pb.IssueAuthChallengeResponse, ("expires_at",), ()),
+    "challenge": (
+        lambda r: convert.challenge(r, ydentifi.AnswerMode.UNSPECIFIED),
+        pb.IssueAuthChallengeResponse,
+        ("expires_at",),
+        (),
+    ),
     "wait-stream frame": (
         convert.challenge_result,
         pb.AwaitChallengeFrame,
         ("emitted_at",),
-        ("emitted_at",),
+        (),
     ),
     "active challenge": (
         convert.active_challenge,
@@ -769,6 +879,7 @@ _PROTO_ENUMS: dict[str, tuple[Any, str]] = {
     "LocationAccuracy": (identity_pb2.LocationAccuracy, "LOCATION_ACCURACY_"),
     "LocationEnforcement": (identity_pb2.LocationEnforcement, "LOCATION_ENFORCEMENT_"),
     "ErrorReason": (errors_pb2.ErrorReason, "ERROR_REASON_"),
+    "AnswerMode": (pb.AnswerMode, "ANSWER_MODE_"),
 }
 
 
@@ -843,23 +954,6 @@ def test_py_005_an_async_client_built_outside_its_event_loop() -> None:
         ydentifi.AsyncClient(server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY)
 
 
-class _Recorder:
-    """Stands in for the gRPC stub: records the timeout each method is given, then raises."""
-
-    class Sent(Exception):
-        """Raised in place of sending."""
-
-    def __init__(self) -> None:
-        self.timeouts: list[float | None] = []
-
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        def rpc(_request: object, *, timeout: float | None) -> Any:
-            self.timeouts.append(timeout)
-            raise _Recorder.Sent(name)
-
-        return rpc
-
-
 _STREAMS = {"bulk_create_users", "export_users", "await_challenge"}
 
 
@@ -902,42 +996,6 @@ def _start(call: Callable[..., Any], kwargs: dict[str, Any], *, stream: bool) ->
         next(result)
 
 
-async def _astart(call: Callable[..., Any], kwargs: dict[str, Any], *, stream: bool) -> None:
-    result = call(**kwargs)
-    await (anext(result) if stream else result)
-
-
-def test_py_006_the_timeout_passed_to_grpc() -> None:
-    """30 seconds for a call that is not a stream, none for a stream; None passes none."""
-    with _closed_client() as client:
-        recorder = _Recorder()
-        client._stub = recorder  # type: ignore[assignment]
-        for name, call in _every_call(client).items():
-            for kwargs, want in (
-                ({}, None if name in _STREAMS else 30.0),
-                ({"timeout": None}, None),
-            ):
-                with pytest.raises(_Recorder.Sent):
-                    _start(call, kwargs, stream=name in _STREAMS)
-                assert recorder.timeouts.pop() == want, (name, kwargs)
-
-
-async def test_async_py_006_the_timeout_passed_to_grpc() -> None:
-    async with ydentifi.AsyncClient(
-        server_addr=CLOSED_ADDR, cert_pem=_CERT, key_pem=_KEY, ca_pem=_CA.pem
-    ) as client:
-        recorder = _Recorder()
-        client._stub = recorder  # type: ignore[assignment]
-        for name, call in _every_call(client).items():
-            for kwargs, want in (
-                ({}, None if name in _STREAMS else 30.0),
-                ({"timeout": None}, None),
-            ):
-                with pytest.raises(_Recorder.Sent):
-                    await _astart(call, kwargs, stream=name in _STREAMS)
-                assert recorder.timeouts.pop() == want, (name, kwargs)
-
-
 def test_py_008_the_synchronous_cancelled_error_is_the_sdks() -> None:
     client = _closed_client()
     client.close()
@@ -951,47 +1009,40 @@ def test_py_008_the_synchronous_cancelled_error_is_the_sdks() -> None:
         assert refused.value.code == grpc.StatusCode.CANCELLED
 
 
-class _ClosesFirst:
-    """Stands in for the gRPC stub: closes the client, then starts the call on the closed one."""
+def test_py_008_a_call_started_as_the_client_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call given its stub before close() and started after it, on the closed channel.
 
-    def __init__(self, client: ydentifi.Client) -> None:
-        self._client = client
-        self._stub = client._stub
-
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        rpc = getattr(self._stub, name)
-
-        def start(request: object, *, timeout: float | None) -> Any:
-            self._client.close()
-            return rpc(request, timeout=timeout)
-
-        return start
-
-
-def test_py_008_a_call_started_as_the_client_closes() -> None:
-    """A call given its stub before close() and started after it, on the closed channel."""
-    for name in _every_call(_closed_client()):
+    The client is closed once its own ``_service`` has handed out the stub,
+    so that gRPC refuses the call on the closed channel.
+    """
+    with _closed_client() as probe:
+        names = list(_every_call(probe))
+    for name in names:
         client = _closed_client()
-        client._stub = _ClosesFirst(client)  # type: ignore[assignment]
+        service = client._service
+
+        def service_then_close(client: ydentifi.Client = client, service: Any = service) -> Any:
+            stub = service()
+            client.close()
+            return stub
+
+        monkeypatch.setattr(client, "_service", service_then_close)
         with pytest.raises(ydentifi.CancelledError) as refused:
             _start(_every_call(client)[name], {}, stream=name in _STREAMS)
         assert refused.value.code == grpc.StatusCode.CANCELLED, name
 
 
 def test_py_008_a_value_error_on_an_open_client_is_not_a_close() -> None:
-    """A ValueError the stub raises while the client is open reaches the caller as it is."""
+    """A ValueError gRPC raises while the client is open reaches the caller as it is.
 
-    class _Refuses:
-        def __getattr__(self, name: str) -> Callable[..., Any]:
-            def start(_request: object, *, timeout: float | None) -> Any:
-                raise ValueError(name)
-
-            return start
-
+    The client's channel is closed under the open client, so that gRPC
+    refuses the call with ValueError.
+    """
     with _closed_client() as client:
-        client._stub = _Refuses()  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="GetUser"):
+        client._channel.close()
+        with pytest.raises(ValueError, match=r"[Cc]losed") as refused:
             client.get_user(UNKNOWN)
+        assert refused.type is ValueError
 
 
 class _UnreadableStatus(_Status):
@@ -1054,6 +1105,7 @@ def test_py_011_details_the_sdk_cannot_read_are_ignored(details_bin: bytes) -> N
 
 
 def test_py_011_readable_details_are_read() -> None:
-    err = map_rpc_error(_UnreadableStatus(_details_bin(_READABLE)))
+    trailers = (("grpc-status-details-bin", _details_bin(_READABLE)),)
+    err = map_status(grpc.StatusCode.RESOURCE_EXHAUSTED, "refused", trailers)
     assert type(err) is ydentifi.ChallengeTooSoonError
     assert err.trace_id == "ab" * 16

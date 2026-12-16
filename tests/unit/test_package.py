@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import enum
 import inspect
 import os
 import subprocess
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import ydentifi
+from ydentifi import _enums
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 
@@ -36,6 +38,7 @@ RPC_METHODS = {
     "VerifyUserTotp": "verify_user_totp",
     "IssueEnrollmentInvite": "issue_enrollment_invite",
     "IssueRecoveryInvite": "issue_recovery_invite",
+    "SubmitOfflineAnswer": "submit_offline_answer",
 }
 STREAM_METHODS = {"bulk_create_users", "export_users", "await_challenge"}
 
@@ -80,6 +83,18 @@ def test_every_method_has_an_example() -> None:
 
 def test_every_exported_name_resolves() -> None:
     assert [n for n in ydentifi.__all__ if not hasattr(ydentifi, n)] == []
+
+
+def test_the_enum_module_exports_every_enum() -> None:
+    enums = {
+        name
+        for name, value in vars(_enums).items()
+        if isinstance(value, type)
+        and issubclass(value, enum.Enum)
+        and value.__module__ == _enums.__name__
+        and not name.startswith("_")
+    }
+    assert sorted(_enums.__all__) == sorted(enums)
 
 
 def test_the_package_imports_with_only_itself_on_the_path() -> None:

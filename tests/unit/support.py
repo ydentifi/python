@@ -9,10 +9,11 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.types import CertificateIssuerPrivateKeyTypes
 from cryptography.x509.oid import NameOID
 
 
-def key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
+def key_pem(key: CertificateIssuerPrivateKeyTypes) -> bytes:
     """Returns a private key as unencrypted PKCS #8 PEM."""
     return key.private_bytes(
         serialization.Encoding.PEM,
@@ -46,10 +47,11 @@ class CA:
         *,
         not_before: dt.datetime | None = None,
         not_after: dt.datetime | None = None,
+        key: CertificateIssuerPrivateKeyTypes | None = None,
     ) -> tuple[bytes, bytes]:
-        """Returns a client certificate and its key, valid for an hour by default."""
+        """Returns a client certificate and its key, valid for an hour and on P-256 by default."""
         now = dt.datetime.now(dt.UTC)
-        key = ec.generate_private_key(ec.SECP256R1())
+        key = key or ec.generate_private_key(ec.SECP256R1())
         cert = (
             x509.CertificateBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-rp")]))

@@ -22,7 +22,6 @@ def main() -> None:
                 min_strength=ydentifi.AuthStrength.DEVICE_ACCESS,
             ),
         )
-        # challenge.qr_encoded is rendered unchanged as a QR code, for a phone to scan.
         print("challenge issued:", challenge.challenge_id)
 
 

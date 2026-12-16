@@ -9,6 +9,7 @@ description = "Official Python client for the Ydentifi identity server."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
+maintainers = [{ name = "Ydentifi", email = "engineering@ydentifi.io" }]
 keywords = ["ydentifi", "mfa", "authentication", "grpc", "identity"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -26,8 +27,8 @@ classifiers = [
 ]
 dependencies = [
     "cryptography>=43.0",
+    "googleapis-common-protos>=1.5.5",
     "grpcio>=1.83.1",
-    "grpcio-status>=1.83.1",
     "protobuf>=7.35.1,<8",
 ]
 
@@ -37,7 +38,7 @@ dev = [
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
     "grpcio-tools>=1.83.1",
-    "ruff>=0.6",
+    "ruff==0.17.6",
     "pyright>=1.1.380",
 ]
 
@@ -45,7 +46,6 @@ dev = [
 Homepage = "https://ydentifi.io"
 Repository = "https://github.com/ydentifi/python"
 Documentation = "https://ydentifi.io/docs"
-Issues = "https://github.com/ydentifi/python/issues"
 
 [tool.hatch.version]
 path = "src/ydentifi/_version.py"

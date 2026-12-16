@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import threading
 from collections.abc import Callable, Generator, Sequence
@@ -12,8 +13,8 @@ import grpc
 from ydentifi import _converters as convert
 from ydentifi._cert_files import CertFiles
 from ydentifi._config import resolve
-from ydentifi._enums import ErrorReason, UserStatus
-from ydentifi._errors import CancelledError, map_rpc_error
+from ydentifi._enums import ChallengeStatus, ErrorReason, UserStatus
+from ydentifi._errors import CancelledError, ConfigurationError, deadline_of, map_rpc_error
 from ydentifi._protogen.protos.identity import identity_service_pb2 as pb
 from ydentifi._protogen.protos.identity import identity_service_pb2_grpc as pb_grpc
 from ydentifi._types import (
@@ -55,8 +56,8 @@ class Client:
 
     A certificate given as files is read again at most once a minute, by the
     next call. A new pair inside its validity dates is presented on a new
-    channel from that call on; the channel it replaces stays open, for the
-    calls in flight on it, until :meth:`Client.close`.
+    channel from that call on; the channel it replaces stays open for the
+    calls in flight on it, and is closed when the last of them ends.
     """
 
     def __init__(
@@ -93,22 +94,44 @@ class Client:
         self._certs = None
         if cfg.cert_path:
             self._certs = CertFiles(cfg.cert_path, cfg.key_path, cfg.cert_pem)
-        self._channel = self._open(cfg.cert_pem, cfg.key_pem)
-        self._stub = pb_grpc.IdentityServiceStub(self._channel)
+        try:
+            self._channel = self._open(cfg.cert_pem, cfg.key_pem)
+        except (TypeError, ValueError, OverflowError) as exc:
+            # gRPC refuses a channel option whose name or value it cannot use.
+            raise ConfigurationError(f"gRPC refused the channel options: {exc}") from exc
+        self._stub = self._stub_on(self._channel)
+        # The channels a renewal replaced that still carry calls; each is
+        # closed when its last call ends.
         self._old_channels: list[grpc.Channel] = []
+        # The calls in flight on each open channel, counted from the moment
+        # the channel's stub is handed out for them.
+        self._calls: dict[grpc.Channel, int] = {self._channel: 0}
         self._closed = False
-        # Guards the channels, the stub, the closed flag and the certificate check.
-        self._lock = threading.Lock()
+        # Guards the channels, the stub, the counts, the closed flag and the
+        # certificate check. It is re-entrant because the end of a call can be
+        # counted on a thread that already holds it: a stream's generator left
+        # in a reference cycle is closed by the garbage collector on whichever
+        # thread the collection runs.
+        self._lock = threading.RLock()
+        # Held for the whole of a close, so that every other close returns
+        # only once the channels are closed.
+        self._close_lock = threading.Lock()
 
     def close(self) -> None:
-        """Closes the client's channels; calls still in flight end with :class:`CancelledError`."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            channels = [self._channel, *self._old_channels]
-        for channel in channels:
-            channel.close()
+        """Closes the client's channels; calls still in flight end with :class:`CancelledError`.
+
+        A close while another is in progress returns when that close has
+        finished.
+        """
+        with self._close_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                channels = [self._channel, *self._old_channels]
+                self._old_channels.clear()
+            for channel in channels:
+                channel.close()
 
     def __enter__(self) -> Client:
         return self
@@ -118,7 +141,8 @@ class Client:
 
     def create_user(self, *, timeout: float | None = DEFAULT_TIMEOUT) -> str:
         """Creates an anonymous user and returns its opaque ID."""
-        resp = self._invoke(self._service().CreateUser, pb.CreateUserRequest(), timeout)
+        request = pb.CreateUserRequest()
+        resp = self._invoke(self._service().CreateUser, request, timeout)
         return resp.opaque_id
 
     def bulk_create_users(
@@ -134,20 +158,24 @@ class Client:
         created, then creates the rest. When the relying party's user cap is
         reached, the iteration ends with fewer than ``count`` IDs.
         """
-        request = pb.BulkCreateUsersRequest(count=count, idempotency_key=idempotency_key)
+        request = pb.BulkCreateUsersRequest(
+            count=convert.uint32("count", count),
+            idempotency_key=convert.text("idempotency_key", idempotency_key),
+        )
         call = self._invoke(self._service().BulkCreateUsers, request, timeout)
+        deadline = deadline_of(timeout)
         try:
             # The summary frame that ends the stream carries no chunk.
             for frame in call:
                 yield from frame.chunk.opaque_ids
         except grpc.RpcError as exc:
-            raise map_rpc_error(exc) from exc
+            raise map_rpc_error(exc, deadline) from exc
         finally:
             call.cancel()
 
     def get_user(self, opaque_id: str, *, timeout: float | None = DEFAULT_TIMEOUT) -> User:
         """Returns one user."""
-        request = pb.GetUserRequest(opaque_id=opaque_id)
+        request = pb.GetUserRequest(opaque_id=convert.text("opaque_id", opaque_id))
         resp = self._invoke(self._service().GetUser, request, timeout)
         return convert.user(resp)
 
@@ -158,14 +186,17 @@ class Client:
         timeout: float | None = None,
     ) -> Generator[User, None, None]:
         """Yields every user of the relying party, after ``start_after_id`` when it is given."""
-        request = pb.ExportUsersRequest(start_after_user_id=start_after_id)
+        request = pb.ExportUsersRequest(
+            start_after_user_id=convert.text("start_after_id", start_after_id)
+        )
         call = self._invoke(self._service().ExportUsers, request, timeout)
+        deadline = deadline_of(timeout)
         try:
             for page in call:
                 for u in page.users:
                     yield convert.user(u)
         except grpc.RpcError as exc:
-            raise map_rpc_error(exc) from exc
+            raise map_rpc_error(exc, deadline) from exc
         finally:
             call.cancel()
 
@@ -182,7 +213,8 @@ class Client:
 
     def delete_user(self, opaque_id: str, *, timeout: float | None = DEFAULT_TIMEOUT) -> None:
         """Deletes a user with the user's devices and challenges; the user's bans stay."""
-        self._invoke(self._service().DeleteUser, pb.DeleteUserRequest(opaque_id=opaque_id), timeout)
+        request = pb.DeleteUserRequest(opaque_id=convert.text("opaque_id", opaque_id))
+        self._invoke(self._service().DeleteUser, request, timeout)
 
     def unlock_user_request_limits(
         self,
@@ -191,7 +223,7 @@ class Client:
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> None:
         """Gives a user back every try of every per-user limit."""
-        request = pb.UnlockUserRequestLimitsRequest(opaque_id=opaque_id)
+        request = pb.UnlockUserRequestLimitsRequest(opaque_id=convert.text("opaque_id", opaque_id))
         self._invoke(self._service().UnlockUserRequestLimits, request, timeout)
 
     def list_devices_for_user(
@@ -201,7 +233,7 @@ class Client:
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> list[Device]:
         """Returns the user's devices in every status: active, inactive and banned."""
-        request = pb.ListDevicesForUserRequest(opaque_id=opaque_id)
+        request = pb.ListDevicesForUserRequest(opaque_id=convert.text("opaque_id", opaque_id))
         resp = self._invoke(self._service().ListDevicesForUser, request, timeout)
         return [convert.device(d) for d in resp.devices]
 
@@ -213,7 +245,10 @@ class Client:
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> None:
         """Revokes one device; the user's TOTP secret is not replaced."""
-        request = pb.RevokeDeviceRequest(opaque_id=opaque_id, device_id=device_id)
+        request = pb.RevokeDeviceRequest(
+            opaque_id=convert.text("opaque_id", opaque_id),
+            device_id=convert.text("device_id", device_id),
+        )
         self._invoke(self._service().RevokeDevice, request, timeout)
 
     def ban_device(
@@ -224,12 +259,16 @@ class Client:
         *,
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> int:
-        """Bans the phone behind a device from the relying party.
+        """Bans the phone behind a device for its user at the relying party.
 
-        Returns how many active devices on that phone the ban moved to
-        ``BANNED``: 0 or 1.
+        Returns how many of the user's active devices on that phone the ban
+        moved to ``BANNED``: 0 or 1.
         """
-        request = pb.BanDeviceRequest(opaque_id=opaque_id, device_id=device_id, reason=reason)
+        request = pb.BanDeviceRequest(
+            opaque_id=convert.text("opaque_id", opaque_id),
+            device_id=convert.text("device_id", device_id),
+            reason=convert.text("reason", reason),
+        )
         return self._invoke(self._service().BanDevice, request, timeout).cascaded_device_count
 
     def unban_device(
@@ -246,9 +285,9 @@ class Client:
         server refuses both and neither.
         """
         request = pb.UnbanDeviceRequest(
-            opaque_id=opaque_id,
-            device_id=device_id,
-            permanent_id=permanent_id,
+            opaque_id=convert.text("opaque_id", opaque_id),
+            device_id=convert.text("device_id", device_id),
+            permanent_id=convert.text("permanent_id", permanent_id),
         )
         self._invoke(self._service().UnbanDevice, request, timeout)
 
@@ -258,9 +297,23 @@ class Client:
         *,
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> Challenge:
-        """Issues a challenge to the user's phones."""
+        """Issues a challenge to the user.
+
+        In the online ceremony the user's phones receive the challenge. For
+        ``AnswerMode.OFFLINE`` it is not sent to them, and the result holds a
+        request symbol for each phone that can answer offline.
+
+        Raises:
+            MalformedResponseError: The response's answer mode is not
+                ``req.answer_mode``, as from a server that does not offer
+                offline approval; or a response of ``AnswerMode.OFFLINE`` has
+                no target, or a target whose ``qr_encoded`` is not ``YOC:``
+                followed by Base45 characters.
+        """
         request = convert.auth_challenge_request(req)
-        return convert.challenge(self._invoke(self._service().IssueAuthChallenge, request, timeout))
+        return convert.challenge(
+            self._invoke(self._service().IssueAuthChallenge, request, timeout), req.answer_mode
+        )
 
     def await_challenge(
         self,
@@ -274,13 +327,14 @@ class Client:
         last frame is the first terminal one (``ChallengeStatus.is_terminal``),
         after which the server ends the stream.
         """
-        request = pb.AwaitChallengeRequest(challenge_id=challenge_id)
+        request = pb.AwaitChallengeRequest(challenge_id=convert.text("challenge_id", challenge_id))
         call = self._invoke(self._service().AwaitChallenge, request, timeout)
+        deadline = deadline_of(timeout)
         try:
             for frame in call:
                 yield convert.challenge_result(frame)
         except grpc.RpcError as exc:
-            raise map_rpc_error(exc) from exc
+            raise map_rpc_error(exc, deadline) from exc
         finally:
             call.cancel()
 
@@ -291,9 +345,36 @@ class Client:
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> list[ActiveChallenge]:
         """Returns the user's open challenges: those pending or delivered, not yet ended."""
-        request = pb.ListActiveChallengesRequest(opaque_id=opaque_id)
+        request = pb.ListActiveChallengesRequest(opaque_id=convert.text("opaque_id", opaque_id))
         resp = self._invoke(self._service().ListActiveChallenges, request, timeout)
         return [convert.active_challenge(s) for s in resp.challenges]
+
+    def submit_offline_answer(
+        self,
+        challenge_id: str,
+        device_id: str,
+        *,
+        code: str | None = None,
+        answer_text: str | None = None,
+        timeout: float | None = DEFAULT_TIMEOUT,
+    ) -> ChallengeStatus:
+        """Submits the answer to a challenge of ``AnswerMode.OFFLINE``; returns its status after.
+
+        Exactly one of ``code``, the code the user typed, and ``answer_text``,
+        the text the terminal's reader read, is given; an empty one counts as
+        not given. The form of the answer is checked before anything is sent,
+        after the encodings of ``challenge_id`` and ``device_id``.
+        ``device_id`` is not otherwise checked: the server evaluates it with
+        the answer, and one that does not name a target of the challenge, in
+        the 36-character form of a UUID, ends the challenge ``REJECTED``.
+
+        Raises:
+            MalformedOfflineAnswerError: The answer's form is wrong, or not
+                exactly one form is given; nothing was sent.
+        """
+        request = convert.offline_answer_request(challenge_id, device_id, code, answer_text)
+        resp = self._invoke(self._service().SubmitOfflineAnswer, request, timeout)
+        return ChallengeStatus(resp.status)
 
     def issue_user_totp_enrollment(
         self,
@@ -304,7 +385,7 @@ class Client:
     ) -> TOTPEnrollment:
         """Returns the user's TOTP secret, or replaces it when ``reuse_existing`` is false."""
         request = pb.IssueUserTotpEnrollmentRequest(
-            opaque_id=opaque_id,
+            opaque_id=convert.text("opaque_id", opaque_id),
             reuse_existing=reuse_existing,
         )
         resp = self._invoke(self._service().IssueUserTotpEnrollment, request, timeout)
@@ -318,7 +399,10 @@ class Client:
         timeout: float | None = DEFAULT_TIMEOUT,
     ) -> bool:
         """Returns whether a TOTP code is right; a code already accepted is not."""
-        request = pb.VerifyUserTotpRequest(opaque_id=opaque_id, totp_code=code)
+        request = pb.VerifyUserTotpRequest(
+            opaque_id=convert.text("opaque_id", opaque_id),
+            totp_code=convert.text("code", code),
+        )
         return self._invoke(self._service().VerifyUserTotp, request, timeout).valid
 
     def issue_enrollment_invite(
@@ -344,22 +428,53 @@ class Client:
         return convert.recovery_invite(resp)
 
     def _service(self) -> pb_grpc.IdentityServiceStub:
-        """Returns the stub for a call, first moving to a renewed certificate when one is due.
+        """Returns the stub for one call, first moving to a renewed certificate when one is due.
+
+        The call is counted on its channel from here until it ends, so that a
+        channel a renewal replaces is closed after its last call, and never
+        between the handing out of its stub and the start of a call.
 
         Raises:
             CancelledError: The client is closed.
         """
+        replaced = None
         with self._lock:
             if self._closed:
                 raise _closed_error()
             if self._certs is not None and self._certs.due():
                 pair = self._certs.read()
                 if pair is not None:
-                    self._old_channels.append(self._channel)
+                    replaced = self._channel
                     self._channel = self._open(*pair)
-                    self._stub = pb_grpc.IdentityServiceStub(self._channel)
+                    self._stub = self._stub_on(self._channel)
+                    self._calls[self._channel] = 0
                     self._certs.cert_pem = pair[0]
-            return self._stub
+                    if self._calls[replaced]:
+                        self._old_channels.append(replaced)
+                        replaced = None
+                    else:
+                        del self._calls[replaced]
+            self._calls[self._channel] += 1
+            stub = self._stub
+        if replaced is not None:
+            replaced.close()
+        return stub
+
+    def _ended(self, channel: grpc.Channel) -> None:
+        """Counts the end of a call on a channel, and closes a replaced channel after its last."""
+        with self._lock:
+            self._calls[channel] -= 1
+            last = channel in self._old_channels and not self._calls[channel]
+            if last:
+                self._old_channels.remove(channel)
+                del self._calls[channel]
+        if last:
+            channel.close()
+
+    def _stub_on(self, channel: grpc.Channel) -> pb_grpc.IdentityServiceStub:
+        """Returns a stub that makes its calls on the channel and counts the end of each."""
+        ended = functools.partial(self._ended, channel)
+        return pb_grpc.IdentityServiceStub(_CountingChannel(channel, ended))
 
     def _invoke(self, rpc: Callable[..., Any], request: object, timeout: float | None) -> Any:
         """Starts one call and returns a unary call's response or a stream's call.
@@ -371,10 +486,11 @@ class Client:
             StatusError: The call ended with a gRPC error.
             CancelledError: The client was closed before the call started.
         """
+        deadline = deadline_of(timeout)
         try:
             return rpc(request, timeout=timeout)
         except grpc.RpcError as exc:
-            raise map_rpc_error(exc) from exc
+            raise map_rpc_error(exc, deadline) from exc
         except ValueError:
             with self._lock:
                 closed = self._closed
@@ -386,3 +502,63 @@ class Client:
         """Returns a new channel that presents the certificate."""
         creds = grpc.ssl_channel_credentials(self._ca_pem, key_pem, cert_pem)
         return grpc.secure_channel(self._target, creds, options=self._options)
+
+
+class _CountingChannel:
+    """The channel a stub is built on: it gives the stub a gRPC channel's methods, counting calls.
+
+    Each method calls ``ended`` once its call ends. A unary call ends when it
+    returns or raises. A stream ends when it is cancelled, which each
+    streaming method of :class:`Client` does once the stream is read to its
+    end, raises, or is closed.
+    """
+
+    def __init__(self, channel: grpc.Channel, ended: Callable[[], None]) -> None:
+        self._channel = channel
+        self._ended = ended
+
+    def unary_unary(self, method: str, **kwargs: Any) -> Callable[..., Any]:
+        """Returns the channel's unary method, counting the end of each call."""
+        rpc = self._channel.unary_unary(method, **kwargs)
+
+        def call(request: object, *, timeout: float | None) -> Any:
+            try:
+                return rpc(request, timeout=timeout)
+            finally:
+                self._ended()
+
+        return call
+
+    def unary_stream(self, method: str, **kwargs: Any) -> Callable[..., Any]:
+        """Returns the channel's streaming method, counting the end of each call."""
+        rpc = self._channel.unary_stream(method, **kwargs)
+
+        def call(request: object, *, timeout: float | None) -> _CountedStream:
+            try:
+                return _CountedStream(rpc(request, timeout=timeout), self._ended)
+            except BaseException:
+                self._ended()
+                raise
+
+        return call
+
+
+class _CountedStream:
+    """A stream's call, whose first cancellation counts the end of the call."""
+
+    def __init__(self, call: Any, ended: Callable[[], None]) -> None:
+        self._call = call
+        self._ended: Callable[[], None] | None = ended
+
+    def __iter__(self) -> _CountedStream:
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._call)
+
+    def cancel(self) -> None:
+        """Cancels the call, and counts its end the first time."""
+        self._call.cancel()
+        ended, self._ended = self._ended, None
+        if ended is not None:
+            ended()

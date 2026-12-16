@@ -24,6 +24,8 @@ class ErrorReason(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     AUTH_STRENGTH_REQUIRED: _ClassVar[ErrorReason]
     AUTH_STRENGTH_INSUFFICIENT: _ClassVar[ErrorReason]
     CHALLENGE_TOO_SOON: _ClassVar[ErrorReason]
+    ANSWER_MODE_MISMATCH: _ClassVar[ErrorReason]
+    NO_OFFLINE_DEVICE_FOR_USER: _ClassVar[ErrorReason]
     TOTP_NOT_ENROLLED: _ClassVar[ErrorReason]
     TOTP_SECRET_KEY_UNAVAILABLE: _ClassVar[ErrorReason]
     TOTP_LOCKED: _ClassVar[ErrorReason]
@@ -60,6 +62,8 @@ DEVICE_INCAPABLE: ErrorReason
 AUTH_STRENGTH_REQUIRED: ErrorReason
 AUTH_STRENGTH_INSUFFICIENT: ErrorReason
 CHALLENGE_TOO_SOON: ErrorReason
+ANSWER_MODE_MISMATCH: ErrorReason
+NO_OFFLINE_DEVICE_FOR_USER: ErrorReason
 TOTP_NOT_ENROLLED: ErrorReason
 TOTP_SECRET_KEY_UNAVAILABLE: ErrorReason
 TOTP_LOCKED: ErrorReason

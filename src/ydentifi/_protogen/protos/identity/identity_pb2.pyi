@@ -98,6 +98,7 @@ class VerificationFailure(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     VERIFICATION_FAILURE_UNSPECIFIED: _ClassVar[VerificationFailure]
     VERIFICATION_FAILURE_LOCATION_MISMATCH: _ClassVar[VerificationFailure]
     VERIFICATION_FAILURE_WRONG_MATCH_CODE: _ClassVar[VerificationFailure]
+    VERIFICATION_FAILURE_WRONG_OFFLINE_ANSWER: _ClassVar[VerificationFailure]
 
 class AuthStrength(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -184,6 +185,7 @@ DECLINE_REASON_CANCELLED: DeclineReason
 VERIFICATION_FAILURE_UNSPECIFIED: VerificationFailure
 VERIFICATION_FAILURE_LOCATION_MISMATCH: VerificationFailure
 VERIFICATION_FAILURE_WRONG_MATCH_CODE: VerificationFailure
+VERIFICATION_FAILURE_WRONG_OFFLINE_ANSWER: VerificationFailure
 AUTH_STRENGTH_UNSPECIFIED: AuthStrength
 AUTH_STRENGTH_DEVICE_ACCESS: AuthStrength
 AUTH_STRENGTH_BIOMETRIC: AuthStrength
