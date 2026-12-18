@@ -1,10 +1,10 @@
 {
   "artefact": "ydentifi",
-  "version": "v0.2.0",
-  "digest": "sha256:5e11308486499721fa9b1b51268024d051a0abd8192a6b807511e920199e695d",
-  "checked_at_ms": 1797423703745,
-  "advisories_at_ms": 1797423703745,
-  "covered_by": "The signed tag `v0.2.0`",
+  "version": "v0.2.1",
+  "digest": "sha256:8cdab9e8ba35af3349b413dd55eb75c7eab2ba1fe30af0775e40352ff6b136db",
+  "checked_at_ms": 1797545723229,
+  "advisories_at_ms": 1797545723229,
+  "covered_by": "The signed tag `v0.2.1`",
   "checks": [
     {
       "name": "Vulnerabilities in the dependencies",

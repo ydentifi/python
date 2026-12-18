@@ -7,8 +7,8 @@
 <p align="center">
   <a href="https://pypi.org/project/ydentifi"><img src="https://img.shields.io/badge/pypi-ydentifi-1BA1C0?style=flat-square" alt="PyPI"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%2B-1BA1C0?style=flat-square" alt="Python Version"></a>
-  <a href="https://github.com/ydentifi/python/releases"><img src="https://img.shields.io/badge/release-v0.2.0-1BA1C0?style=flat-square" alt="Release"></a>
-  <a href="#security"><img src="https://img.shields.io/badge/security-scanned%2016%20Dec%202026-2EA043?style=flat-square" alt="Security: scanned 16 Dec 2026"></a>
+  <a href="https://github.com/ydentifi/python/releases"><img src="https://img.shields.io/badge/release-v0.2.1-1BA1C0?style=flat-square" alt="Release"></a>
+  <a href="#security"><img src="https://img.shields.io/badge/security-scanned%2017%20Dec%202026-2EA043?style=flat-square" alt="Security: scanned 17 Dec 2026"></a>
   <a href="https://ydentifi.io"><img src="https://img.shields.io/badge/ydentifi-identity%20server-1BA1C0?style=flat-square" alt="Ydentifi"></a>
 </p>
 
@@ -53,11 +53,12 @@ Python 3.11 or later is required. The SDK supports every CPython version the Pyt
 
 ## Before the first call
 
-The client calls a deployment of the Ydentifi server, which is self-hosted. The deployment's operator provides three inputs:
+The client calls a deployment of the Ydentifi server, which is self-hosted. The deployment's operator provides three inputs, and a fourth where it applies:
 
 - **The server's address**: the host and port of its relying-party listener. The server listens on port 50051 unless its configuration sets another; a deployment behind a load balancer may publish another port, such as 443. An address without a port means port 443.
 - **The relying party's certificate and private key**, issued by the deployment's certificate authority.
 - **The deployment's CA bundle**, with which the client verifies the server.
+- **The server's name**, optional: the name the server's certificate is verified against, given with `server_name=` or `YDFI_SERVER_NAME` when the certificate does not name the host of the address, as when the address is an IP address.
 
 A wrong CA bundle, server name or client certificate fails the TLS handshake, and the call raises `UnavailableError`. When the address resolves to more than one IP address, the error describes the last address tried, and can read as a network fault, such as `Network is unreachable` for an IPv6 address the host cannot reach. The text of every `UnavailableError` that carries no reason therefore ends with a note that the TLS handshake may have failed, whatever the cause: a host name that does not resolve and a refused connection carry the same note. For a CA bundle that did not issue the server's certificate, gRPC writes `CERTIFICATE_VERIFY_FAILED` to standard error; a wrong server name writes nothing there.
 
@@ -103,6 +104,8 @@ asyncio.run(main())
 ```
 
 One client serves a whole application: it is built once, shared, and closed by its `with` block.
+
+When the server's certificate does not name the host of the address, as when the address is an IP address, `server_name=` gives the name the certificate is verified against, as described under [Configuration](#configuration).
 
 ---
 
@@ -264,7 +267,7 @@ The tables under each method list that method's own errors. Any call can also ra
 | `UnauthenticatedError` | `MTLS_CERT_EXPIRED` | The certificate expired after the connection opened. See [Renewing the certificate](#renewing-the-certificate) |
 | `PermissionDeniedError` | `PERMISSION_DENIED` | The deployment's operator has disabled the relying party |
 | `FailedPreconditionError` | `LICENSE_EXPIRED` | The deployment's license expired more than 30 days ago |
-| `FailedPreconditionError` | `LICENSE_VIOLATED` | The deployment's license has a policy version this server does not support. Every call is refused until its operator installs a license the server supports |
+| `FailedPreconditionError` | `LICENSE_VIOLATED` | The server has no license loaded, or refuses the deployment's license for a reason other than its expiry and its licensed seats, such as a policy version this server does not support. Every call is refused until its operator installs a license the server accepts |
 | `InvalidArgumentError` | `INVALID_ARGUMENT` | An ID is malformed: an opaque ID that is not 64 lowercase hex characters, a device ID that is not a UUID, a permanent ID over 256 bytes or not printable ASCII. `field` names it. The `device_id` of `submit_offline_answer` is the exception: it is evaluated as part of the answer; see there |
 | `AbortedError` | `SERVER_UNAVAILABLE` | A concurrent call on the same user, device or key held a lock for over 5 seconds. Nothing changed, and a retry may succeed |
 | `DeadlineExceededError` | — | The call ran past its `timeout`, and the client ended it |
@@ -391,18 +394,18 @@ A generator is read by one thread or task at a time.
 
 ## Security
 
-Scanned on 16 December 2026, against the advisory databases of that day.
+Scanned on 17 December 2026, against the advisory databases of that day.
 
 | Scan | Tool | Result |
 |---|---|---|
 | Vulnerabilities in the dependencies | [OSV-Scanner](https://google.github.io/osv-scanner/) v2.6.0 · [OSV.dev](https://osv.dev) | 🟢 No issues found in 7 packages |
-| Licences of the dependencies | [SBOM](https://github.com/ydentifi/python/blob/v0.2.0/security/sbom.cdx.json) | 🟢 7 packages: Apache-2.0 (2), BSD-3-Clause (2), Apache-2.0 OR BSD-3-Clause (1), MIT-0 (1), PSF-2.0 (1) |
+| Licences of the dependencies | [SBOM](https://github.com/ydentifi/python/blob/v0.2.1/security/sbom.cdx.json) | 🟢 7 packages: Apache-2.0 (2), BSD-3-Clause (2), Apache-2.0 OR BSD-3-Clause (1), MIT-0 (1), PSF-2.0 (1) |
 | Secrets in the published files | [betterleaks](https://github.com/betterleaks/betterleaks) v1.9.0 | 🟢 No leaks found |
 | Static analysis | [Ruff](https://docs.astral.sh/ruff/) 0.17.6 · [flake8-bandit rules (S)](https://docs.astral.sh/ruff/rules/#flake8-bandit-s) | 🟢 All checks passed |
 
-🟢 Nothing found · 🟡 Found, and does not affect this release: the [VEX](https://github.com/ydentifi/python/blob/v0.2.0/security/vex.openvex.json) states why · 🔴 Found, and affects this release
+🟢 Nothing found · 🟡 Found, and does not affect this release: the [VEX](https://github.com/ydentifi/python/blob/v0.2.1/security/vex.openvex.json) states why · 🔴 Found, and affects this release
 
-Vulnerabilities are to be reported to [security@ydentifi.io](mailto:security@ydentifi.io); for reference, see our [security policy](https://ydentifi.io/legal/security). [SECURITY.md](https://github.com/ydentifi/python/blob/v0.2.0/SECURITY.md) holds the SBOM, the VEX and how to verify this release.
+Vulnerabilities are to be reported to [security@ydentifi.io](mailto:security@ydentifi.io); for reference, see our [security policy](https://ydentifi.io/legal/security). [SECURITY.md](https://github.com/ydentifi/python/blob/v0.2.1/SECURITY.md) holds the SBOM, the VEX and how to verify this release.
 
 ---
 
@@ -471,10 +474,14 @@ def bulk_create_users(
 
 ```python
 import contextlib
+import uuid
 
-with contextlib.closing(client.bulk_create_users(1000, "migration-2026-01")) as ids:
+# The key names this batch: a call again with the same key yields the same
+# users, so a new batch takes a new key, kept until the batch is complete.
+key = f"import-{uuid.uuid4()}"
+with contextlib.closing(client.bulk_create_users(10, key)) as ids:
     created = set(ids)
-print(len(created), "of 1000")
+print(len(created), "of 10")
 ```
 
 **Errors**, raised while iterating:
@@ -1409,7 +1416,7 @@ See [StatusError](#statuserror) under Error handling. `ydentifi.ErrorReason` is 
 ## Version
 
 ```python
-ydentifi.__version__  # "0.2.0"
+ydentifi.__version__  # "0.2.1"
 ```
 
 Versions are 0.x: a minor version may change the API.

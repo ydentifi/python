@@ -7,7 +7,7 @@ import ipaddress
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -107,6 +107,23 @@ class Config:
     key_path: str
 
 
+def _certificate_variables(env: Mapping[str, str]) -> tuple[str, str, str]:
+    """Returns the certificate's paths the environment gives, and the half pair it sets alone.
+
+    The two variables are used together or not at all: when one is set
+    without the other, both paths are empty, and the third value names the
+    variable set and the one missing.
+    """
+    cert_path, key_path = env.get(ENV_TLS_CERT_PATH, ""), env.get(ENV_TLS_KEY_PATH, "")
+    if cert_path and key_path:
+        return cert_path, key_path, ""
+    if cert_path:
+        return "", "", f"{ENV_TLS_CERT_PATH} is set without {ENV_TLS_KEY_PATH}"
+    if key_path:
+        return "", "", f"{ENV_TLS_KEY_PATH} is set without {ENV_TLS_CERT_PATH}"
+    return "", "", ""
+
+
 def resolve(  # noqa: PLR0912 -- one branch per configuration rule, in order
     *,
     server_addr: str | None = None,
@@ -154,11 +171,9 @@ def resolve(  # noqa: PLR0912 -- one branch per configuration rule, in order
     env = os.environ
     addr = server_addr or env.get(ENV_SERVER_ADDR, "")
     name = server_name or env.get(ENV_SERVER_NAME, "")
+    half_pair = ""
     if not cert_path and cert_pem is None:
-        # The two variables are used together or not at all.
-        cert_path, key_path = env.get(ENV_TLS_CERT_PATH, ""), env.get(ENV_TLS_KEY_PATH, "")
-        if not cert_path or not key_path:
-            cert_path = key_path = ""
+        cert_path, key_path, half_pair = _certificate_variables(env)
     if not ca_path and ca_pem is None:
         ca_path = env.get(ENV_TLS_CA_PATH, "")
 
@@ -179,6 +194,8 @@ def resolve(  # noqa: PLR0912 -- one branch per configuration rule, in order
                 "cert_path is given without key_path; the two are given together"
             )
         key_pem = _read(key_path)
+    elif half_pair:
+        raise ConfigurationError(f"no client certificate: {half_pair}; the two are used together")
     else:
         raise ConfigurationError(
             f"no client certificate: {ENV_TLS_CERT_PATH} and {ENV_TLS_KEY_PATH} are unset, "

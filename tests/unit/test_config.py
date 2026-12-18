@@ -162,6 +162,22 @@ def test_sdk_cfg_003_the_certificate_variables_are_used_together(
         resolve(server_addr="auth.example.com:443", ca_pem=_CA.pem)
 
 
+@pytest.mark.parametrize(
+    ("given", "missing"),
+    [("YDFI_TLS_CERT_PATH", "YDFI_TLS_KEY_PATH"), ("YDFI_TLS_KEY_PATH", "YDFI_TLS_CERT_PATH")],
+)
+def test_one_certificate_variable_alone_names_the_other(
+    given: str, missing: str, files: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(given, files["cert_path"])
+    monkeypatch.setenv(missing, "")
+    with pytest.raises(ydentifi.ConfigurationError) as raised:
+        resolve(server_addr="auth.example.com:443", ca_pem=_CA.pem)
+    assert str(raised.value) == (
+        f"no client certificate: {given} is set without {missing}; the two are used together"
+    )
+
+
 def test_sdk_cfg_003_an_empty_path_is_not_given(
     files: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
